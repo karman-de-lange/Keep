@@ -1,10 +1,12 @@
 package matter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,8 +23,12 @@ import (
 	levelcontroldef "thingfabric.dev/go-fabric/cluster/spec/levelcontrol"
 	temperaturemeasurementdef "thingfabric.dev/go-fabric/cluster/spec/temperaturemeasurement"
 	"thingfabric.dev/go-fabric/contract"
+	"thingfabric.dev/go-fabric/datatype"
 	"thingfabric.dev/go-fabric/device"
+	"thingfabric.dev/go-fabric/im"
+	"thingfabric.dev/go-fabric/im/subscription"
 	"thingfabric.dev/go-fabric/node"
+	"thingfabric.dev/go-fabric/store"
 
 	"keep/internal/ewelink"
 	"keep/internal/reading"
@@ -227,7 +233,7 @@ func TestTemperatureAndPower(t *testing.T) {
 	ctx := context.Background()
 	n, err := newHub(ctx, Identity{
 		Passcode: 20202021, Discriminator: 3840, VendorID: testVendorID, ProductID: testProductID,
-	}, filepath.Join(t.TempDir(), "fabric.db"))
+	}, filepath.Join(t.TempDir(), "fabric.db"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,6 +389,497 @@ func TestNotifyDoesNotHoldTheBridgeLock(t *testing.T) {
 	}
 }
 
+func TestDropStoredSubscriptionsKeepsTheFabric(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fabric.db")
+	db, err := store.OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := store.Apply(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO matter_settings (key, value) VALUES ('keep', 'paired')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.New(db).SaveServerSubscription(ctx, 1419423432, 1, 538561921, []byte("resume")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := dropStoredSubscriptions(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("cleared %d, want 1", n)
+	}
+
+	db, err = store.OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := store.New(db).LoadServerSubscriptions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("subscriptions left %d", len(rows))
+	}
+	var value string
+	if err := db.QueryRow(`SELECT value FROM matter_settings WHERE key = 'keep'`).Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	if value != "paired" {
+		t.Fatalf("setting %q", value)
+	}
+	again, err := dropStoredSubscriptions(path)
+	if err != nil || again != 0 {
+		t.Fatalf("second clear %d %v", again, err)
+	}
+}
+
+func TestDropStoredSubscriptionsMissingFile(t *testing.T) {
+	n, err := dropStoredSubscriptions(filepath.Join(t.TempDir(), "missing.db"))
+	if err != nil || n != 0 {
+		t.Fatalf("missing %d %v", n, err)
+	}
+}
+
+func TestDropStoredSubscriptionsIgnoresAStrangerFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fabric.db")
+	db, err := store.OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err := dropStoredSubscriptions(path)
+	if err != nil || n != 0 {
+		t.Fatalf("stranger %d %v", n, err)
+	}
+}
+
+func TestFreshSubscriptionHoldsChangesThroughPriming(t *testing.T) {
+	m := subscription.NewManager(subscription.Config{}, nil)
+	var reports int
+	m.SetReportSender(func(context.Context, *subscription.Subscription, subscription.Report) subscription.ReportOutcome {
+		reports++
+		return subscription.Sent
+	})
+	path := im.ConcreteAttributePath{
+		Endpoint: 1, Cluster: 6, Attribute: 0,
+		HasEndpoint: true, HasCluster: true, HasAttribute: true,
+	}
+	sub, err := m.Subscribe(subscription.SubscribeArgs{
+		FabricIndex: 1, PeerNodeID: 1, SessionID: 1,
+		MaxIntervalCeiling: 600,
+		AttributePaths:     []im.ConcreteAttributePath{path},
+		Priming:            true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	holdFreshSubscriptions(m, nil, map[uint32]struct{}{}, now)
+	m.OnAttributeChanged(path)
+	primed := now.Add(20 * time.Second)
+	sub.EndPriming(primed)
+	m.Tick(context.Background(), primed.Add(time.Second))
+	if reports != 0 {
+		t.Fatalf("reports %d while the gate holds, want 0", reports)
+	}
+	releaseHomeReport(m, sub.ID, primed)
+	m.Tick(context.Background(), primed.Add(time.Second))
+	if reports != 0 {
+		t.Fatalf("reports %d inside the settle, want 0", reports)
+	}
+	m.Tick(context.Background(), primed.Add(reportSettle))
+	if reports != 1 {
+		t.Fatalf("reports %d once Home has the subscribe answer, want 1", reports)
+	}
+}
+
+func TestSubscribeTraceOpensTheGate(t *testing.T) {
+	m := subscription.NewManager(subscription.Config{}, nil)
+	var reports int
+	m.SetReportSender(func(context.Context, *subscription.Subscription, subscription.Report) subscription.ReportOutcome {
+		reports++
+		return subscription.Sent
+	})
+	path := im.ConcreteAttributePath{
+		Endpoint: 1, Cluster: 6, Attribute: 0,
+		HasEndpoint: true, HasCluster: true, HasAttribute: true,
+	}
+	sub, err := m.Subscribe(subscription.SubscribeArgs{
+		FabricIndex: 1, PeerNodeID: 1, SessionID: 1,
+		MinIntervalFloor: 0, MaxIntervalCeiling: 600,
+		AttributePaths: []im.ConcreteAttributePath{path},
+		Priming:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	home := &homeReports{}
+	home.attach(m)
+	holdFreshSubscriptions(m, home, map[uint32]struct{}{}, now)
+	m.OnAttributeChanged(path)
+	primed := now.Add(20 * time.Second)
+	sub.EndPriming(primed)
+
+	var buf bytes.Buffer
+	h := &homeLog{
+		next: slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}),
+		home: home,
+		now:  func() time.Time { return primed },
+	}
+	rec := slog.NewRecord(primed, slog.LevelDebug, "matter.rx.im.subscribe", 0)
+	rec.AddAttrs(
+		slog.Int("subscription_id", int(sub.ID)),
+		slog.Int("paths", 4),
+		slog.Int("event_paths", 1),
+		slog.Int("initial_events", 2),
+		slog.Int("min_interval", 0),
+		slog.Int("max_interval", 600),
+	)
+	if err := h.Handle(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "home.subscribe") || !strings.Contains(buf.String(), "max_interval=600") || !strings.Contains(buf.String(), "event_paths=1") || !strings.Contains(buf.String(), "initial_events=2") {
+		t.Fatalf("log %q", buf.String())
+	}
+	m.Tick(context.Background(), primed.Add(time.Second))
+	if reports != 0 {
+		t.Fatalf("reports %d inside the settle, want 0", reports)
+	}
+	m.Tick(context.Background(), primed.Add(reportSettle))
+	if reports != 1 {
+		t.Fatalf("reports %d after the subscribe trace, want 1", reports)
+	}
+
+	buf.Reset()
+	ok := slog.NewRecord(primed, slog.LevelDebug, "matter.rx.im.status_ack", 0)
+	ok.AddAttrs(slog.String("status", "Success"), slog.Int("exchange_id", 7))
+	if err := h.Handle(context.Background(), ok); err != nil {
+		t.Fatal(err)
+	}
+	bad := slog.NewRecord(primed, slog.LevelDebug, "matter.rx.im.status_ack", 0)
+	bad.AddAttrs(slog.String("status", "INVALID_SUBSCRIPTION"), slog.Int("exchange_id", 9))
+	if err := h.Handle(context.Background(), bad); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "Success") || !strings.Contains(buf.String(), "INVALID_SUBSCRIPTION") {
+		t.Fatalf("status log %q", buf.String())
+	}
+}
+
+func TestSecondControllerReportsUntilTheHubIsKnown(t *testing.T) {
+	m := subscription.NewManager(subscription.Config{}, nil)
+	var phone, other int
+	m.SetReportSender(func(_ context.Context, sub *subscription.Subscription, _ subscription.Report) subscription.ReportOutcome {
+		switch sub.PeerNodeID {
+		case 20:
+			phone++
+		default:
+			other++
+		}
+		return subscription.Sent
+	})
+	path := onOffPath()
+	first := subscribePeer(t, m, 20, 1, path)
+	second := subscribePeer(t, m, 30, 2, path)
+	now := time.Now()
+	home := &homeReports{}
+	home.attach(m)
+	seen := map[uint32]struct{}{}
+	holdFreshSubscriptions(m, home, seen, now)
+	m.OnAttributeChanged(path)
+	primed := now.Add(20 * time.Second)
+	first.EndPriming(primed)
+	second.EndPriming(primed)
+	h := homeLogger(home, primed, &bytes.Buffer{})
+	noteSubscribe(t, h, first.ID, "10.3.1.115:1")
+	noteSubscribe(t, h, second.ID, "10.3.1.117:1")
+	m.Tick(context.Background(), primed.Add(reportSettle))
+	if phone != 1 || other != 1 {
+		t.Fatalf("phone %d other %d, want one report each while no hub is known", phone, other)
+	}
+}
+
+func TestHubHoldsTheOtherController(t *testing.T) {
+	m := subscription.NewManager(subscription.Config{}, nil)
+	var hubReports, phoneReports int
+	m.SetReportSender(func(_ context.Context, sub *subscription.Subscription, _ subscription.Report) subscription.ReportOutcome {
+		switch sub.PeerNodeID {
+		case 10:
+			hubReports++
+		case 20:
+			phoneReports++
+		}
+		return subscription.Sent
+	})
+	path := onOffPath()
+	home := &homeReports{}
+	home.attach(m)
+	if !home.noteHub(10) {
+		t.Fatal("hub")
+	}
+	now := time.Now()
+	seen := map[uint32]struct{}{}
+	hub := subscribePeer(t, m, 10, 1, path)
+	holdFreshSubscriptions(m, home, seen, now)
+	phone := subscribePeer(t, m, 20, 2, path)
+	holdFreshSubscriptions(m, home, seen, now)
+	m.OnAttributeChanged(path)
+	primed := now.Add(20 * time.Second)
+	hub.EndPriming(primed)
+	phone.EndPriming(primed)
+	h := homeLogger(home, primed, &bytes.Buffer{})
+	noteSubscribe(t, h, hub.ID, "10.3.1.121:1")
+	var buf bytes.Buffer
+	h.next = slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})
+	noteSubscribe(t, h, phone.ID, "10.3.1.115:1")
+	if !strings.Contains(buf.String(), "quiet=true") {
+		t.Fatalf("log %q", buf.String())
+	}
+	m.Tick(context.Background(), primed.Add(time.Second))
+	if hubReports != 0 || phoneReports != 0 {
+		t.Fatalf("inside settle hub %d phone %d", hubReports, phoneReports)
+	}
+	m.Tick(context.Background(), primed.Add(reportSettle))
+	if hubReports != 1 || phoneReports != 0 {
+		t.Fatalf("after settle hub %d phone %d", hubReports, phoneReports)
+	}
+	holdFreshSubscriptions(m, home, seen, primed.Add(reportSettle))
+	left := m.Snapshot()
+	if len(left) != 1 || left[0].ID != hub.ID {
+		t.Fatalf("subscriptions %+v, want only the hub", left)
+	}
+	m.Tick(context.Background(), primed.Add(time.Hour))
+	if phoneReports != 0 {
+		t.Fatalf("phone reports %d after it was dropped", phoneReports)
+	}
+}
+
+func TestHubDropsAControllerThatAlreadyReports(t *testing.T) {
+	m := subscription.NewManager(subscription.Config{}, nil)
+	var hubReports, phoneReports int
+	m.SetReportSender(func(_ context.Context, sub *subscription.Subscription, _ subscription.Report) subscription.ReportOutcome {
+		switch sub.PeerNodeID {
+		case 10:
+			hubReports++
+		case 20:
+			phoneReports++
+		}
+		return subscription.Sent
+	})
+	path := onOffPath()
+	home := &homeReports{}
+	home.attach(m)
+	now := time.Now()
+	seen := map[uint32]struct{}{}
+	phone := subscribePeer(t, m, 20, 2, path)
+	holdFreshSubscriptions(m, home, seen, now)
+	m.OnAttributeChanged(path)
+	primed := now.Add(20 * time.Second)
+	phone.EndPriming(primed)
+	h := homeLogger(home, primed, &bytes.Buffer{})
+	noteSubscribe(t, h, phone.ID, "10.3.1.115:1")
+	m.Tick(context.Background(), primed.Add(reportSettle))
+	if phoneReports != 1 {
+		t.Fatalf("phone %d before the hub, want 1", phoneReports)
+	}
+	if !home.noteHub(10) {
+		t.Fatal("hub")
+	}
+	hub := subscribePeer(t, m, 10, 1, path)
+	holdFreshSubscriptions(m, home, seen, primed)
+	left := m.Snapshot()
+	if len(left) != 1 || left[0].ID != hub.ID {
+		t.Fatalf("subscriptions %+v, want only the hub", left)
+	}
+	hub.EndPriming(primed)
+	noteSubscribe(t, h, hub.ID, "10.3.1.121:1")
+	m.OnAttributeChanged(path)
+	m.Tick(context.Background(), primed.Add(reportSettle))
+	if phoneReports != 1 || hubReports != 1 {
+		t.Fatalf("phone %d hub %d after the phone was dropped", phoneReports, hubReports)
+	}
+}
+
+func TestPhoneReportsIfTheHubLeavesBeforeTheDrop(t *testing.T) {
+	m := subscription.NewManager(subscription.Config{}, nil)
+	var phoneReports int
+	m.SetReportSender(func(_ context.Context, sub *subscription.Subscription, _ subscription.Report) subscription.ReportOutcome {
+		if sub.PeerNodeID == 20 {
+			phoneReports++
+		}
+		return subscription.Sent
+	})
+	path := onOffPath()
+	home := &homeReports{}
+	home.attach(m)
+	home.noteHub(10)
+	now := time.Now()
+	seen := map[uint32]struct{}{}
+	hub := subscribePeer(t, m, 10, 1, path)
+	holdFreshSubscriptions(m, home, seen, now)
+	phone := subscribePeer(t, m, 20, 2, path)
+	holdFreshSubscriptions(m, home, seen, now)
+	m.OnAttributeChanged(path)
+	primed := now.Add(20 * time.Second)
+	hub.EndPriming(primed)
+	phone.EndPriming(primed)
+	h := homeLogger(home, primed, &bytes.Buffer{})
+	noteSubscribe(t, h, hub.ID, "10.3.1.121:1")
+	noteSubscribe(t, h, phone.ID, "10.3.1.115:1")
+	if err := m.Close(hub.ID); err != nil {
+		t.Fatal(err)
+	}
+	holdFreshSubscriptions(m, home, seen, primed)
+	m.Tick(context.Background(), primed)
+	if phoneReports != 1 {
+		t.Fatalf("phone reports %d after the hub left during subscribe, want 1", phoneReports)
+	}
+	if _, err := m.Get(phone.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOTAWriteNamesTheHub(t *testing.T) {
+	m := subscription.NewManager(subscription.Config{}, nil)
+	m.SetReportSender(func(context.Context, *subscription.Subscription, subscription.Report) subscription.ReportOutcome {
+		return subscription.Sent
+	})
+	home := &homeReports{}
+	home.attach(m)
+	path := onOffPath()
+	hub := subscribePeer(t, m, 10, 1, path)
+	var buf bytes.Buffer
+	h := homeLogger(home, time.Now(), &buf)
+	noteSubscribe(t, h, hub.ID, "10.3.1.121:56116")
+	if home.hubPeer() != 0 {
+		t.Fatalf("hub %d before the write", home.hubPeer())
+	}
+	write := func(cluster datatype.ClusterID) {
+		t.Helper()
+		rec := slog.NewRecord(time.Now(), slog.LevelWarn, "matter.tx.im.write_status", 0)
+		rec.AddAttrs(
+			slog.String("src", "10.3.1.121:56116"),
+			slog.Any("endpoint", datatype.EndpointNumber(0)),
+			slog.Any("cluster", cluster),
+			slog.Any("attribute", datatype.AttributeID(0)),
+		)
+		if err := h.Handle(context.Background(), rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(6)
+	if home.hubPeer() != 0 {
+		t.Fatalf("hub %d from a different cluster", home.hubPeer())
+	}
+	buf.Reset()
+	write(hubCluster)
+	if home.hubPeer() != 10 {
+		t.Fatalf("hub %d", home.hubPeer())
+	}
+	if !strings.Contains(buf.String(), "home.hub") || !strings.Contains(buf.String(), "node_id=10") {
+		t.Fatalf("log %q", buf.String())
+	}
+	buf.Reset()
+	write(hubCluster)
+	if strings.Contains(buf.String(), "home.hub") {
+		t.Fatalf("repeat log %q", buf.String())
+	}
+}
+
+func TestHubDropsEveryOtherController(t *testing.T) {
+	m := subscription.NewManager(subscription.Config{}, nil)
+	m.SetReportSender(func(context.Context, *subscription.Subscription, subscription.Report) subscription.ReportOutcome {
+		return subscription.Sent
+	})
+	path := onOffPath()
+	home := &homeReports{}
+	home.attach(m)
+	home.noteHub(10)
+	now := time.Now()
+	seen := map[uint32]struct{}{}
+	hub := subscribePeer(t, m, 10, 1, path)
+	holdFreshSubscriptions(m, home, seen, now)
+	first := subscribePeer(t, m, 20, 2, path)
+	holdFreshSubscriptions(m, home, seen, now)
+	second := subscribePeer(t, m, 20, 3, path)
+	holdFreshSubscriptions(m, home, seen, now)
+	primed := now.Add(20 * time.Second)
+	hub.EndPriming(primed)
+	first.EndPriming(primed)
+	second.EndPriming(primed)
+	h := homeLogger(home, primed, &bytes.Buffer{})
+	noteSubscribe(t, h, hub.ID, "10.3.1.121:1")
+	noteSubscribe(t, h, first.ID, "10.3.1.115:1")
+	noteSubscribe(t, h, second.ID, "10.3.1.115:2")
+	holdFreshSubscriptions(m, home, seen, primed)
+	var ids []uint32
+	for _, info := range m.Snapshot() {
+		ids = append(ids, info.ID)
+	}
+	if len(ids) != 1 || ids[0] != hub.ID {
+		t.Fatalf("subscriptions %v, want only the hub", ids)
+	}
+}
+
+func onOffPath() im.ConcreteAttributePath {
+	return im.ConcreteAttributePath{
+		Endpoint: 1, Cluster: 6, Attribute: 0,
+		HasEndpoint: true, HasCluster: true, HasAttribute: true,
+	}
+}
+
+func subscribePeer(t *testing.T, m *subscription.Manager, peer datatype.NodeID, session datatype.SessionID, path im.ConcreteAttributePath) *subscription.Subscription {
+	t.Helper()
+	sub, err := m.Subscribe(subscription.SubscribeArgs{
+		FabricIndex: 1, PeerNodeID: peer, SessionID: session,
+		MinIntervalFloor: 0, MaxIntervalCeiling: 600,
+		AttributePaths: []im.ConcreteAttributePath{path},
+		Priming:        true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sub
+}
+
+func homeLogger(home *homeReports, now time.Time, buf *bytes.Buffer) *homeLog {
+	return &homeLog{
+		next: slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelInfo}),
+		home: home,
+		now:  func() time.Time { return now },
+	}
+}
+
+func noteSubscribe(t *testing.T, h *homeLog, id uint32, src string) {
+	t.Helper()
+	rec := slog.NewRecord(h.clock(), slog.LevelDebug, "matter.rx.im.subscribe", 0)
+	rec.AddAttrs(
+		slog.Int("subscription_id", int(id)),
+		slog.String("src", src),
+		slog.Int("paths", 1),
+		slog.Int("event_paths", 1),
+		slog.Int("initial_events", 1),
+		slog.Int("min_interval", 0),
+		slog.Int("max_interval", 600),
+	)
+	if err := h.Handle(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSubscriptionAndPoll(t *testing.T) {
 	w := 3.0
 	c := 18.0
@@ -403,12 +900,22 @@ func TestSubscriptionAndPoll(t *testing.T) {
 	b.probes = []*climate{probe}
 	var polls int
 	probe.OnMatterValueChanged(func() { polls++ })
-	b.poll()
-	if polls != 0 {
-		t.Fatalf("poll notified %d", polls)
+	if got := b.absorbCloud(ewelink.CloudPush{ID: "missing", Params: json.RawMessage(`{"currentTemperature":"1"}`)}); len(got) != 0 || polls != 0 {
+		t.Fatalf("unknown push %d notified %d", len(got), polls)
 	}
 	if b.store.Devices[0].Celsius == nil || *b.store.Devices[0].Celsius != 18 {
 		t.Fatalf("celsius %v", b.store.Devices[0].Celsius)
+	}
+	got := b.absorbCloud(ewelink.CloudPush{ID: "m", Params: json.RawMessage(`{"currentTemperature":"19"}`)})
+	if polls != 0 {
+		t.Fatalf("absorb notified %d", polls)
+	}
+	if b.store.Devices[0].Celsius == nil || *b.store.Devices[0].Celsius != 19 {
+		t.Fatalf("celsius %v", b.store.Devices[0].Celsius)
+	}
+	b.deliver(got)
+	if polls != 1 {
+		t.Fatalf("deliver notified %d", polls)
 	}
 
 	returned := func(br *bridge) {
@@ -426,6 +933,101 @@ func TestSubscriptionAndPoll(t *testing.T) {
 	}
 	returned(&bridge{store: ewelink.Store{AT: "token"}})
 	returned(&bridge{meters: []*plugMeter{m}})
+}
+
+func TestInstallListKeepsFreshLAN(t *testing.T) {
+	t.Chdir(t.TempDir())
+	here := 18.0
+	cloud := 30.0
+	b := &bridge{store: ewelink.Store{Devices: []ewelink.Device{
+		{ID: "lan", Celsius: &here, Route: ewelink.RouteLAN, IP: "10.1.1.1", Switches: []string{"on"}},
+		{ID: "far", Route: ewelink.RouteCloud, Online: true, Switches: []string{"off"}},
+	}}}
+	b.lanAt = map[string]time.Time{"lan": time.Now()}
+	got := b.installList(ewelink.Store{APIKey: "user", Devices: []ewelink.Device{
+		{ID: "lan", Celsius: &cloud, Route: ewelink.RouteCloud, Switches: []string{"off"}},
+		{ID: "far", Celsius: &cloud, Route: ewelink.RouteCloud, Online: true, Switches: []string{"on"}},
+		{ID: "new", Name: "Shed", Route: ewelink.RouteCloud},
+	}})
+	if b.store.APIKey != "user" || len(b.store.Devices) != 3 {
+		t.Fatalf("store %+v", b.store.Devices)
+	}
+	lan := b.store.Devices[0]
+	if lan.IP != "10.1.1.1" || lan.Route != ewelink.RouteLAN || lan.Switches[0] != "on" {
+		t.Fatalf("lan %+v", lan)
+	}
+	if lan.Celsius == nil || *lan.Celsius != 18 {
+		t.Fatalf("lan celsius %v", lan.Celsius)
+	}
+	if b.store.Devices[1].Celsius == nil || *b.store.Devices[1].Celsius != 30 {
+		t.Fatalf("far celsius %v", b.store.Devices[1].Celsius)
+	}
+	var sawFar, sawLAN bool
+	for _, u := range got {
+		if u.ID == "lan" {
+			sawLAN = true
+		}
+		if u.ID == "far" && u.Switch != nil && *u.Switch {
+			sawFar = true
+		}
+	}
+	if sawLAN || !sawFar {
+		t.Fatalf("updates %+v", got)
+	}
+	saved, err := ewelink.LoadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Devices[0].Route != ewelink.RouteLAN || saved.Devices[0].Celsius == nil || *saved.Devices[0].Celsius != 18 {
+		t.Fatalf("saved %+v", saved.Devices[0])
+	}
+}
+
+func TestCloudPushLeavesFreshLAN(t *testing.T) {
+	c := 18.0
+	b := &bridge{store: ewelink.Store{Devices: []ewelink.Device{{
+		ID: "d", Celsius: &c, Route: ewelink.RouteLAN, Switches: []string{"off"},
+	}}}}
+	got := b.absorbCloud(ewelink.CloudPush{ID: "d", Params: json.RawMessage(`{"switch":"on","currentTemperature":"21"}`)})
+	if len(got) != 2 {
+		t.Fatalf("%d updates", len(got))
+	}
+	var sawSwitch, sawClimate bool
+	for _, u := range got {
+		if u.Cloud.IsZero() {
+			t.Fatal("cloud push was not stamped")
+		}
+		if u.Switch != nil && *u.Switch {
+			sawSwitch = true
+		}
+		if u.Climate != nil && u.Climate.Celsius != nil && *u.Climate.Celsius == 21 {
+			sawClimate = true
+		}
+	}
+	if !sawSwitch || !sawClimate {
+		t.Fatalf("%+v", got)
+	}
+	if b.store.Devices[0].Switches[0] != "off" {
+		t.Fatal("switch was stored before Home adopted it")
+	}
+	if b.store.Devices[0].Celsius == nil || *b.store.Devices[0].Celsius != 21 {
+		t.Fatalf("celsius %v", b.store.Devices[0].Celsius)
+	}
+	b.lanAt = map[string]time.Time{"d": time.Now()}
+	n := 30.0
+	b.store.Devices[0].Celsius = &n
+	on := true
+	b.store.Devices[0].Online = on
+	if extra := b.absorbCloud(ewelink.CloudPush{ID: "d", Params: json.RawMessage(`{"switch":"off","currentTemperature":"1"}`)}); len(extra) != 0 {
+		t.Fatalf("fresh lan accepted %d", len(extra))
+	}
+	if *b.store.Devices[0].Celsius != 30 || b.store.Devices[0].Switches[0] != "off" {
+		t.Fatalf("%+v", b.store.Devices[0])
+	}
+	off := false
+	if extra := b.absorbCloud(ewelink.CloudPush{ID: "d", Online: &off}); len(extra) != 0 || b.store.Devices[0].Online {
+		t.Fatal("presence")
+	}
 }
 
 func TestOneDeviceSendsInOrder(t *testing.T) {
@@ -603,7 +1205,7 @@ func TestNodeAcceptsStoredIdentity(t *testing.T) {
 		ProductID:     testProductID,
 	}
 	ctx := context.Background()
-	n, err := newHub(ctx, id, filepath.Join(t.TempDir(), "fabric.db"))
+	n, err := newHub(ctx, id, filepath.Join(t.TempDir(), "fabric.db"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +1235,7 @@ func TestOldBridgeNameBecomesKeep(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "fabric.db")
 	ctx := context.Background()
-	n, err := newHub(ctx, id, path)
+	n, err := newHub(ctx, id, path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -644,7 +1246,7 @@ func TestOldBridgeNameBecomesKeep(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	n, err = newHub(ctx, id, path)
+	n, err = newHub(ctx, id, path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,7 +1266,7 @@ func TestOldBridgeNameBecomesKeep(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	n, err = newHub(ctx, id, path)
+	n, err = newHub(ctx, id, path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

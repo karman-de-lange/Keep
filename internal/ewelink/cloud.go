@@ -6,12 +6,17 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"time"
 )
+
+// ErrToken means the access token was rejected. The refresh token can
+// replace it. A 412 is the monthly call quota, not this error.
+var ErrToken = errors.New("eWeLink token expired")
 
 func apiHost(region string) (string, error) {
 	switch region {
@@ -40,27 +45,33 @@ func signBody(secret string, body []byte) string {
 	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
+// RefreshDevices reads the homes and the things once. Live readings come
+// from the cloud socket. Calling this on a timer spends the monthly quota:
+// a free app id allows 50,000 calls per region.
 func RefreshDevices(s Store) (Store, error) {
-	next, err := fetchDevices(s)
+	next, key, err := fetchDevices(s)
 	if err != nil {
 		return s, err
 	}
 	MergeAddresses(next, s.Devices)
 	s.Devices = next
+	if key != "" {
+		s.APIKey = key
+	}
 	return s, nil
 }
 
-func fetchDevices(s Store) ([]Device, error) {
-	homes, err := fetchHomes(s)
+func fetchDevices(s Store) ([]Device, string, error) {
+	homes, key, err := fetchHomes(s)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var all []Device
 	seen := map[string]bool{}
 	for _, home := range homes {
 		list, err := fetchHomeThings(s, home.id)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		for _, d := range list {
 			if seen[d.ID] {
@@ -71,7 +82,7 @@ func fetchDevices(s Store) ([]Device, error) {
 			all = append(all, d)
 		}
 	}
-	return all, nil
+	return all, key, nil
 }
 
 type home struct {
@@ -79,28 +90,33 @@ type home struct {
 	name string
 }
 
-func fetchHomes(s Store) ([]home, error) {
+func fetchHomes(s Store) ([]home, string, error) {
 	resp, err := getAPI(s, "/v2/family")
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var data struct {
 		FamilyList []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
+			ID     string `json:"id"`
+			Name   string `json:"name"`
+			APIKey string `json:"apikey"`
 		} `json:"familyList"`
 	}
 	if err := json.Unmarshal(resp.Data, &data); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(data.FamilyList) == 0 {
-		return []home{{name: ""}}, nil
+		return []home{{name: ""}}, "", nil
 	}
 	homes := make([]home, 0, len(data.FamilyList))
+	var key string
 	for _, f := range data.FamilyList {
+		if key == "" {
+			key = f.APIKey
+		}
 		homes = append(homes, home{id: f.ID, name: f.Name})
 	}
-	return homes, nil
+	return homes, key, nil
 }
 
 func fetchHomeThings(s Store, familyID string) ([]Device, error) {
@@ -205,11 +221,59 @@ func doJSON(req *http.Request) (apiError, error) {
 		return apiError{}, err
 	}
 	if res.StatusCode == http.StatusUnauthorized {
-		return apiError{}, fmt.Errorf("eWeLink token expired, run: keep login")
+		return apiError{}, fmt.Errorf("%w, run: keep login", ErrToken)
 	}
 	var out apiError
 	if err := json.Unmarshal(b, &out); err != nil {
 		return apiError{}, fmt.Errorf("eWeLink %s: %s", res.Status, bytes.TrimSpace(b))
 	}
 	return out, nil
+}
+
+// RefreshToken trades the refresh token for a new access token. The access
+// token lasts 30 days. The socket handshake is what notices it has ended.
+func RefreshToken(s Store) (Store, error) {
+	if s.RT == "" {
+		return s, fmt.Errorf("%w, run: keep login", ErrToken)
+	}
+	host, err := apiHost(s.Region)
+	if err != nil {
+		return s, err
+	}
+	raw, err := json.Marshal(map[string]string{"rt": s.RT})
+	if err != nil {
+		return s, err
+	}
+	req, err := http.NewRequest(http.MethodPost, host+"/v2/user/refresh", bytes.NewReader(raw))
+	if err != nil {
+		return s, err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.AT)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-CK-Appid", s.AppID)
+	resp, err := doJSON(req)
+	if err != nil {
+		return s, err
+	}
+	if resp.Error == 401 || resp.Error == 402 {
+		return s, fmt.Errorf("%w, run: keep login", ErrToken)
+	}
+	if resp.Error != 0 {
+		return s, fmt.Errorf("eWeLink refresh: %s (%d)", resp.Msg, resp.Error)
+	}
+	var data struct {
+		AT string `json:"at"`
+		RT string `json:"rt"`
+	}
+	if err := json.Unmarshal(resp.Data, &data); err != nil {
+		return s, err
+	}
+	if data.AT == "" {
+		return s, fmt.Errorf("eWeLink refresh had no access token")
+	}
+	s.AT = data.AT
+	if data.RT != "" {
+		s.RT = data.RT
+	}
+	return s, nil
 }

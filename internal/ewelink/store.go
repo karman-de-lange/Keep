@@ -34,6 +34,21 @@ type Store struct {
 	Devices     []Device `json:"devices"`
 }
 
+// userAPIKey is the account key the cloud socket handshake asks for.
+// The family list carries it. A device record carries the same key when
+// the device belongs to this account, which is what an older auth file has.
+func (s Store) userAPIKey() string {
+	if s.APIKey != "" {
+		return s.APIKey
+	}
+	for _, d := range s.Devices {
+		if d.APIKey != "" {
+			return d.APIKey
+		}
+	}
+	return ""
+}
+
 type Device struct {
 	Name    string `json:"name"`
 	Home    string `json:"home,omitempty"`

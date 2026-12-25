@@ -48,11 +48,14 @@ func Login(appID, appSecret, redirectURL string) (Store, error) {
 	if err := exchangeCode(&s, code); err != nil {
 		return Store{}, err
 	}
-	devices, err := fetchDevices(s)
+	devices, key, err := fetchDevices(s)
 	if err != nil {
 		return Store{}, err
 	}
 	s.Devices = devices
+	if key != "" {
+		s.APIKey = key
+	}
 	return s, nil
 }
 

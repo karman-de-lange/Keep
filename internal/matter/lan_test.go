@@ -682,3 +682,35 @@ func currentLevel(t *testing.T, d *device.Device) uint8 {
 	}
 	return *level
 }
+
+func TestMeterPokeWaits(t *testing.T) {
+	var n int
+	m := &plugMeter{id: "p"}
+	m.OnMatterValueChanged(func() { n++ })
+	small := 10.2
+	b := &bridge{
+		meters: []*plugMeter{m},
+		store:  ewelink.Store{Devices: []ewelink.Device{{ID: "p", Meters: []ewelink.Meter{{Watts: &small}}}}},
+	}
+	b.pokeOutlet("p", 0)
+	b.pokeOutlet("p", 0)
+	if n != 1 {
+		t.Fatalf("pokes %d", n)
+	}
+	big := 40.0
+	b.store.Devices[0].Meters[0].Watts = &big
+	b.pokeOutlet("p", 0)
+	if n != 2 {
+		t.Fatalf("a real step %d", n)
+	}
+	b.mu.Lock()
+	mark := b.reported["p/p/0"]
+	mark.at = time.Now().Add(-meterQuiet)
+	b.reported["p/p/0"] = mark
+	b.mu.Unlock()
+	b.store.Devices[0].Meters[0].Watts = &small
+	b.pokeOutlet("p", 0)
+	if n != 3 {
+		t.Fatalf("after the quiet window %d", n)
+	}
+}

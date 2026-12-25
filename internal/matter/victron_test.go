@@ -20,7 +20,7 @@ func TestVictronTiles(t *testing.T) {
 	ctx := context.Background()
 	n, err := newHub(ctx, Identity{
 		Passcode: 20202021, Discriminator: 3840, VendorID: testVendorID, ProductID: testProductID,
-	}, filepath.Join(t.TempDir(), "fabric.db"))
+	}, filepath.Join(t.TempDir(), "fabric.db"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

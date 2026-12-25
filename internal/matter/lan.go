@@ -21,6 +21,11 @@ const (
 	// lanFreshFor is how long a LAN advertisement keeps the cloud from
 	// replacing that device.
 	lanFreshFor = 45 * time.Second
+	// meterQuiet is the soonest a watt or climate tile is drawn again.
+	// The Apple TV HD acknowledges Matter reports slowly. A plug's watts
+	// change on every LAN ask, and three reports it does not acknowledge
+	// end the Home subscription.
+	meterQuiet = 30 * time.Second
 	// seqHold is how long an older sequence is still older. A plug that
 	// rebooted and started its counter again is accepted after this.
 	seqHold = 5 * time.Second
@@ -305,6 +310,9 @@ func (b *bridge) adoptOutlet(id string, outlet int, on bool) {
 }
 
 func (b *bridge) pokeOutlet(id string, outlet int) {
+	if !b.meterDue(id, outlet) {
+		return
+	}
 	b.mu.Lock()
 	meters := slices.Clone(b.meters)
 	b.mu.Unlock()
@@ -316,6 +324,9 @@ func (b *bridge) pokeOutlet(id string, outlet int) {
 }
 
 func (b *bridge) pokeClimate(id string) {
+	if !b.due("c/"+id, meterQuiet) {
+		return
+	}
 	b.mu.Lock()
 	probes := slices.Clone(b.probes)
 	b.mu.Unlock()
@@ -359,6 +370,28 @@ func (b *bridge) absorbPlain(id string, f ewelink.Found, plain string) []reading
 	}
 	next := cloneDevice(*cur)
 	ewelink.ApplyAdvertised(&next, plain)
+	updates := changedReadings(id, cur, &next, time.Time{})
+	b.touchLAN(id)
+	if f.Seq > 0 {
+		if b.lanSeq == nil {
+			b.lanSeq = map[string]int64{}
+		}
+		b.lanSeq[id] = f.Seq
+	}
+	if f.Raw != "" {
+		if b.lanTxt == nil {
+			b.lanTxt = map[string]string{}
+		}
+		b.lanTxt[id] = sig
+	}
+	return updates
+}
+
+// changedReadings writes meters, climate, and level from next onto cur
+// and returns an update for each change. Switches are reported and left
+// for adoptSwitches. cloud is set on a socket push so a newer LAN
+// advertisement wins.
+func changedReadings(id string, cur, next *ewelink.Device, cloud time.Time) []reading.Update {
 	var updates []reading.Update
 	if !sameWords(cur.Switches, next.Switches) {
 		n := len(next.Switches)
@@ -377,7 +410,7 @@ func (b *bridge) absorbPlain(id string, f ewelink.Found, plain string) []reading
 				continue
 			}
 			on := word == "on"
-			updates = append(updates, reading.Update{ID: id, Outlet: i, Switch: &on})
+			updates = append(updates, reading.Update{ID: id, Outlet: i, Switch: &on, Cloud: cloud})
 		}
 	}
 	if !metersEqual(cur.Meters, next.Meters) {
@@ -398,7 +431,7 @@ func (b *bridge) absorbPlain(id string, f ewelink.Found, plain string) []reading
 			if meterOne(a, c) {
 				continue
 			}
-			updates = append(updates, reading.Update{ID: id, Outlet: i, Power: powerOf(c)})
+			updates = append(updates, reading.Update{ID: id, Outlet: i, Power: powerOf(c), Cloud: cloud})
 		}
 	}
 	if !sameFloat(cur.Celsius, next.Celsius) || !sameFloat(cur.Humidity, next.Humidity) {
@@ -409,7 +442,7 @@ func (b *bridge) absorbPlain(id string, f ewelink.Found, plain string) []reading
 		updates = append(updates, reading.Update{ID: id, Climate: &reading.Climate{
 			Celsius:  cloneFloat(next.Celsius),
 			Humidity: cloneFloat(next.Humidity),
-		}})
+		}, Cloud: cloud})
 	}
 	if !sameInt(cur.Brightness, next.Brightness) || !sameInt(cur.Warmth, next.Warmth) {
 		cur.Brightness = next.Brightness
@@ -417,20 +450,7 @@ func (b *bridge) absorbPlain(id string, f ewelink.Found, plain string) []reading
 		updates = append(updates, reading.Update{ID: id, Level: &reading.Level{
 			Brightness: cloneInt(next.Brightness),
 			Warmth:     cloneInt(next.Warmth),
-		}})
-	}
-	b.touchLAN(id)
-	if f.Seq > 0 {
-		if b.lanSeq == nil {
-			b.lanSeq = map[string]int64{}
-		}
-		b.lanSeq[id] = f.Seq
-	}
-	if f.Raw != "" {
-		if b.lanTxt == nil {
-			b.lanTxt = map[string]string{}
-		}
-		b.lanTxt[id] = sig
+		}, Cloud: cloud})
 	}
 	return updates
 }
@@ -458,6 +478,75 @@ func noteAddress(d *ewelink.Device, f ewelink.Found) {
 	d.IP = f.IP
 	d.Port = ewelink.ListenPort(f.Port)
 	d.Route = ewelink.RouteLAN
+}
+
+// meterMark is one watt report Home has already been given.
+type meterMark struct {
+	at time.Time
+	m  ewelink.Meter
+}
+
+// meterDue reports whether this outlet may tell Home now. A step of a
+// watt, a volt, or a watt-hour goes at once. Smaller jitter waits out
+// meterQuiet, which is what a plug sends on every LAN ask.
+func (b *bridge) meterDue(id string, outlet int) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var cur ewelink.Meter
+	if dev, ok := deviceByID(b.store.Devices, id); ok {
+		cur = dev.Meter(outlet)
+	}
+	key := "p/" + id + "/" + itoa(outlet)
+	if b.reported == nil {
+		b.reported = map[string]meterMark{}
+	}
+	prev, seen := b.reported[key]
+	now := time.Now()
+	if seen && now.Sub(prev.at) < meterQuiet && !meterStep(prev.m, cur) {
+		return false
+	}
+	b.reported[key] = meterMark{at: now, m: cur}
+	return true
+}
+
+// meterStep is a change large enough to draw at once.
+func meterStep(a, b ewelink.Meter) bool {
+	return floatStep(a.Watts, b.Watts, 1) ||
+		floatStep(a.Volts, b.Volts, 1) ||
+		floatStep(a.Amps, b.Amps, 0.05) ||
+		floatStep(a.Wh, b.Wh, 1)
+}
+
+func floatStep(a, b *float64, step float64) bool {
+	if a == nil || b == nil {
+		return a != b
+	}
+	d := *a - *b
+	if d < 0 {
+		d = -d
+	}
+	return d >= step
+}
+
+// due reports whether key may notify Home now. A repeat inside every
+// waits. The first call, and one after the window, go through.
+func (b *bridge) due(key string, every time.Duration) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.poked == nil {
+		b.poked = map[string]time.Time{}
+	}
+	if time.Since(b.poked[key]) < every {
+		return false
+	}
+	b.poked[key] = time.Now()
+	return true
 }
 
 func (b *bridge) touchLAN(id string) {
