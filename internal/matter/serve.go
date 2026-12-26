@@ -19,7 +19,6 @@ import (
 	onoffdef "thingfabric.dev/go-fabric/cluster/spec/onoff"
 	"thingfabric.dev/go-fabric/datatype"
 	"thingfabric.dev/go-fabric/device"
-	"thingfabric.dev/go-fabric/im/subscription"
 	"thingfabric.dev/go-fabric/node"
 	"thingfabric.dev/go-fabric/store"
 	"thingfabric.dev/go-fabric/tlv"
@@ -111,490 +110,6 @@ func Serve(ctx context.Context, s ewelink.Store, readings chan reading.Update) e
 	return n.Run(ctx)
 }
 
-// reportGate holds a new subscription's change reports until Home has
-// sent SubscribeResponse. The priming report of this bridge takes about
-// twenty seconds. A change that leaves on its own exchange before that
-// answer is in is rejected with Matter status 0x7D, and the library then
-// drops the subscription. The gate is longer than priming. The library
-// caps it at the send interval, so the real wait is about two minutes
-// when Home never finishes the subscribe.
-//
-// reportSettle is the wait after SubscribeResponse. The answer and the
-// first change report cannot leave in the same instant, or Home still
-// answers 0x7D. Two seconds is enough for that answer to land, and short
-// enough that Home's reader is still there when the report arrives. The
-// old ninety-second wait outlived that reader: the report then arrived
-// to a subscription Home had already dropped.
-//
-// A second controller is not given a longer hold. The library stamps
-// lastReport when the subscription is admitted, and DeferReports will not
-// keep a hold past the send interval after that, about two minutes. Home
-// answers the first data report to that controller with 0x7D once the hub
-// is subscribed, and then shows the bridge unreachable. The hub is the
-// peer that writes endpoint 0 cluster 42 attribute 0 (DefaultOTAProviders).
-// Its node id is learned from that write. After SubscribeResponse, that
-// other subscription is dropped. Release does not re-announce. The gate
-// still covers priming so nothing leaves in the moment before the drop.
-const (
-	reportGate   = 3 * time.Minute
-	reportSettle = 2 * time.Second
-)
-
-// The Apple TV writes DefaultOTAProviders here after it subscribes. The
-// phone does not. The write is how the bridge tells the hub from the
-// other controllers.
-const (
-	hubCluster   = 42
-	hubAttribute = 0
-)
-
-// homeReports turns the bridge's subscribe trace into the moment the
-// gate may open. The trace is debug-only. This handler keeps it off the
-// log except for the subscribe itself and a status that is not Success.
-// It also remembers which peer is the Home hub.
-type homeReports struct {
-	mu        sync.Mutex
-	m         *subscription.Manager
-	hub       datatype.NodeID
-	peerBySrc map[string]datatype.NodeID
-	missedSrc map[string]struct{}
-	openedIDs map[uint32]struct{}
-	// held is a subscription whose subscribe trace did not open the
-	// gate because the hub was already up. The gate opens if that
-	// subscription later becomes the only one reporting.
-	held map[uint32]struct{}
-}
-
-func (h *homeReports) attach(m *subscription.Manager) {
-	if h == nil {
-		return
-	}
-	h.mu.Lock()
-	h.m = m
-	h.mu.Unlock()
-}
-
-func (h *homeReports) manager() *subscription.Manager {
-	if h == nil {
-		return nil
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.m
-}
-
-func (h *homeReports) logger() *slog.Logger {
-	return slog.New(&homeLog{
-		next: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}),
-		home: h,
-	})
-}
-
-func (h *homeReports) hubPeer() datatype.NodeID {
-	if h == nil {
-		return 0
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.hub
-}
-
-// noteHub records the peer that wrote the hub's provider list. The same
-// peer again is not a change.
-func (h *homeReports) noteHub(id datatype.NodeID) bool {
-	if h == nil || id == 0 {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.hub == id {
-		return false
-	}
-	h.hub = id
-	return true
-}
-
-func (h *homeReports) noteSrc(src string, peer datatype.NodeID) {
-	if h == nil || src == "" || peer == 0 {
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.peerBySrc == nil {
-		h.peerBySrc = map[string]datatype.NodeID{}
-	}
-	h.peerBySrc[src] = peer
-}
-
-func (h *homeReports) peerBy(src string) (datatype.NodeID, bool) {
-	if h == nil || src == "" {
-		return 0, false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	id, ok := h.peerBySrc[src]
-	return id, ok && id != 0
-}
-
-func (h *homeReports) markOpened(id uint32) {
-	if h == nil || id == 0 {
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.openedIDs == nil {
-		h.openedIDs = map[uint32]struct{}{}
-	}
-	h.openedIDs[id] = struct{}{}
-}
-
-func (h *homeReports) opened(id uint32) bool {
-	if h == nil || id == 0 {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	_, ok := h.openedIDs[id]
-	return ok
-}
-
-func (h *homeReports) markHeld(id uint32) {
-	if h == nil || id == 0 {
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.held == nil {
-		h.held = map[uint32]struct{}{}
-	}
-	h.held[id] = struct{}{}
-}
-
-func (h *homeReports) takeHeld(id uint32) bool {
-	if h == nil || id == 0 {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if _, ok := h.held[id]; !ok {
-		return false
-	}
-	delete(h.held, id)
-	return true
-}
-
-func (h *homeReports) forget(id uint32) {
-	if h == nil || id == 0 {
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	delete(h.openedIDs, id)
-	delete(h.held, id)
-}
-
-// silenced reports whether id belongs to a controller that must not be
-// sent change reports: the learned hub is subscribed, and id is not it.
-func (h *homeReports) silenced(m *subscription.Manager, id uint32) bool {
-	if h == nil || m == nil || id == 0 || h.hubPeer() == 0 {
-		return false
-	}
-	sub, err := m.Get(id)
-	if err != nil || sub.PeerNodeID == 0 || sub.PeerNodeID == h.hubPeer() {
-		return false
-	}
-	for _, info := range m.Snapshot() {
-		if info.PeerNodeID == h.hubPeer() {
-			return true
-		}
-	}
-	return false
-}
-
-type homeLog struct {
-	next slog.Handler
-	home *homeReports
-	// now is the clock. Nil is time.Now. Tests set it.
-	now func() time.Time
-}
-
-func (h *homeLog) Enabled(context.Context, slog.Level) bool { return true }
-
-func (h *homeLog) Handle(ctx context.Context, r slog.Record) error {
-	if h == nil || h.next == nil {
-		return nil
-	}
-	if r.Message == "matter.tx.im.write_status" {
-		h.noteHubWrite(r)
-	}
-	if r.Level >= slog.LevelInfo {
-		return h.next.Handle(ctx, r)
-	}
-	switch r.Message {
-	case "matter.rx.im.subscribe":
-		id := uint32(recordUint(r, "subscription_id"))
-		h.noteSubscriber(id, recordString(r, "src"))
-		if h.home != nil {
-			h.home.markOpened(id)
-		}
-		m := h.manager()
-		quiet := h.home.silenced(m, id)
-		if quiet {
-			h.home.markHeld(id)
-		} else {
-			releaseHomeReport(m, id, h.clock())
-		}
-		slog.New(h.next).Info("home.subscribe",
-			"subscription_id", id,
-			"paths", recordUint(r, "paths"),
-			"event_paths", recordUint(r, "event_paths"),
-			"initial_events", recordUint(r, "initial_events"),
-			"min_interval", recordUint(r, "min_interval"),
-			"max_interval", recordUint(r, "max_interval"),
-			"quiet", quiet)
-	case "matter.rx.im.subscribe.reject":
-		slog.New(h.next).Info("home.subscribe.reject",
-			"stage", recordString(r, "stage"),
-			"status", recordString(r, "status"))
-	case "matter.rx.im.status_ack":
-		status := recordString(r, "status")
-		if status != "" && status != "Success" {
-			slog.New(h.next).Info("home.status",
-				"exchange_id", recordUint(r, "exchange_id"),
-				"status", status)
-		}
-	}
-	return nil
-}
-
-func (h *homeLog) manager() *subscription.Manager {
-	if h == nil || h.home == nil {
-		return nil
-	}
-	return h.home.manager()
-}
-
-// noteSubscriber remembers which address a subscription's peer used, so
-// the hub write that follows on that address can be tied to the peer.
-func (h *homeLog) noteSubscriber(id uint32, src string) {
-	if h == nil || h.home == nil || id == 0 || src == "" {
-		return
-	}
-	m := h.home.manager()
-	if m == nil {
-		return
-	}
-	sub, err := m.Get(id)
-	if err != nil || sub.PeerNodeID == 0 {
-		return
-	}
-	h.home.noteSrc(src, sub.PeerNodeID)
-}
-
-// noteHubWrite learns the hub from DefaultOTAProviders. The status is a
-// warning because the cluster is not mounted. The peer is the one whose
-// subscribe used the same source address.
-func (h *homeLog) noteHubWrite(r slog.Record) {
-	if h == nil || h.home == nil {
-		return
-	}
-	if recordUint(r, "endpoint") != 0 || recordUint(r, "cluster") != hubCluster || recordUint(r, "attribute") != hubAttribute {
-		return
-	}
-	src := recordString(r, "src")
-	peer, ok := h.home.peerBy(src)
-	if !ok {
-		if h.home.noteMiss(src) {
-			slog.New(h.next).Info("home.hub.miss", "src", src)
-		}
-		return
-	}
-	if h.home.noteHub(peer) {
-		slog.New(h.next).Info("home.hub", "node_id", uint64(peer))
-	}
-}
-
-func (h *homeReports) noteMiss(src string) bool {
-	if h == nil || src == "" {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if _, ok := h.missedSrc[src]; ok {
-		return false
-	}
-	if h.missedSrc == nil {
-		h.missedSrc = map[string]struct{}{}
-	}
-	h.missedSrc[src] = struct{}{}
-	return true
-}
-
-func (h *homeLog) clock() time.Time {
-	if h != nil && h.now != nil {
-		return h.now()
-	}
-	return time.Now()
-}
-
-func (h *homeLog) WithAttrs(attrs []slog.Attr) slog.Handler {
-	if h == nil {
-		return h
-	}
-	out := *h
-	out.next = h.next.WithAttrs(attrs)
-	return &out
-}
-
-func (h *homeLog) WithGroup(name string) slog.Handler {
-	if h == nil {
-		return h
-	}
-	out := *h
-	out.next = h.next.WithGroup(name)
-	return &out
-}
-
-func recordUint(r slog.Record, key string) uint64 {
-	var n uint64
-	r.Attrs(func(a slog.Attr) bool {
-		if a.Key != key {
-			return true
-		}
-		n, _ = attrUint(a)
-		return false
-	})
-	return n
-}
-
-func attrUint(a slog.Attr) (uint64, bool) {
-	switch a.Value.Kind() {
-	case slog.KindUint64:
-		return a.Value.Uint64(), true
-	case slog.KindInt64:
-		v := a.Value.Int64()
-		if v < 0 {
-			return 0, false
-		}
-		return uint64(v), true
-	case slog.KindAny:
-		switch n := a.Value.Any().(type) {
-		case uint8:
-			return uint64(n), true
-		case uint16:
-			return uint64(n), true
-		case uint32:
-			return uint64(n), true
-		case uint64:
-			return n, true
-		case int:
-			if n < 0 {
-				return 0, false
-			}
-			return uint64(n), true
-		case datatype.ClusterID:
-			return uint64(n), true
-		case datatype.AttributeID:
-			return uint64(n), true
-		case datatype.EndpointNumber:
-			return uint64(n), true
-		}
-	}
-	return 0, false
-}
-
-func recordString(r slog.Record, key string) string {
-	var s string
-	r.Attrs(func(a slog.Attr) bool {
-		if a.Key != key {
-			return true
-		}
-		s = a.Value.String()
-		return false
-	})
-	return s
-}
-
-func holdHomeReports(ctx context.Context, n *node.Node, home *homeReports) {
-	if n == nil {
-		return
-	}
-	seen := map[uint32]struct{}{}
-	tick := time.NewTicker(50 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		holdFreshSubscriptions(n.Subscriptions(), home, seen, time.Now())
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-		}
-	}
-}
-
-func holdFreshSubscriptions(m *subscription.Manager, home *homeReports, seen map[uint32]struct{}, now time.Time) {
-	if m == nil {
-		return
-	}
-	live := m.Snapshot()
-	current := make(map[uint32]struct{}, len(live))
-	for _, info := range live {
-		current[info.ID] = struct{}{}
-		silence := home.silenced(m, info.ID)
-		_, known := seen[info.ID]
-		if !known {
-			seen[info.ID] = struct{}{}
-		}
-		sub, err := m.Get(info.ID)
-		if err != nil {
-			continue
-		}
-		// The gate has to be in place before priming ends. The engine
-		// does not report a subscription that is still priming, and the
-		// first pass here is during that window.
-		if !known {
-			sub.DeferReports(now, reportGate)
-		}
-		if silence && home.opened(info.ID) {
-			if err := m.Release(info.ID); err != nil {
-				continue
-			}
-			delete(seen, info.ID)
-			delete(current, info.ID)
-			home.forget(info.ID)
-			logHome("home.quiet.release", "subscription_id", info.ID, "node_id", uint64(info.PeerNodeID))
-			continue
-		}
-		if !silence && home.takeHeld(info.ID) {
-			sub.DeferReports(now, 0)
-			logHome("home.quiet.open", "subscription_id", info.ID, "node_id", uint64(info.PeerNodeID))
-		}
-	}
-	for id := range seen {
-		if _, ok := current[id]; !ok {
-			delete(seen, id)
-			home.forget(id)
-		}
-	}
-}
-
-func logHome(msg string, args ...any) {
-	slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})).Info(msg, args...)
-}
-
-// releaseHomeReport opens the gate two seconds after SubscribeResponse.
-// A subscription the manager has already dropped is left alone.
-func releaseHomeReport(m *subscription.Manager, id uint32, now time.Time) {
-	if m == nil || id == 0 {
-		return
-	}
-	sub, err := m.Get(id)
-	if err != nil {
-		return
-	}
-	sub.DeferReports(now, reportSettle)
-}
-
 // dropStoredSubscriptions deletes only the rows the bridge would resume.
 // Fabrics, keys, and the setup code stay. A missing file is a first
 // start. A file that is not this store is left alone.
@@ -655,6 +170,9 @@ func newHub(ctx context.Context, id Identity, path string, logger *slog.Logger) 
 		},
 		Store:  node.StorePath{Path: path},
 		Logger: logger,
+		// A table of one answers TableFull when Apple opens the Apple TV's fabric.
+		// One minute is the longest silence granted. Apple asks for ten, and a restarted bridge is quiet until that read ends.
+		Limits: node.Limits{SubscriptionMaxInterval: time.Minute},
 	}
 	if names := lanInterfaces(); len(names) > 0 {
 		cfg.Network.MDNS = node.MDNSResponder{Interfaces: names}
@@ -773,6 +291,28 @@ func (b *bridge) noteSwitch(a accessory, d *device.Device) {
 	b.switches = append(b.switches, switchView{id: a.Device.ID, outlet: a.Outlet, srv: srv})
 }
 
+// mirrorSwitch sets the Home tile to the state the bulb already has.
+// A white command turns the bulb on and does not go through OnOff, so
+// the tile would stay off. Set reports the value and does not send it
+// back to the bulb.
+func (b *bridge) mirrorSwitch(id string, outlet int, on bool) {
+	if b == nil || id == "" {
+		return
+	}
+	b.mu.Lock()
+	var srv *onoff.Server
+	for _, view := range b.switches {
+		if view.id == id && view.outlet == outlet {
+			srv = view.srv
+			break
+		}
+	}
+	b.mu.Unlock()
+	if srv != nil && srv.OnOff() != on {
+		srv.Set(on)
+	}
+}
+
 func accessoryOptions(a accessory) device.Options {
 	return device.Options{
 		StableKey: device.StringKey(a.Key),
@@ -817,18 +357,30 @@ type bridge struct {
 	// quiet is the time until which an outside switch is ignored for that
 	// device, because Home just sent one.
 	quiet map[string]time.Time
-	// poked is when a climate tile last told Home.
-	poked map[string]time.Time
 	// reported is the last watt reading Home was told, and when.
 	reported map[string]meterMark
+	// climates is the last climate Home was told, and when.
+	climates map[string]climateMark
 	// order queues Send and remember for one device. mu stays off the post,
 	// so without this a later command can store an older on/off or colour.
 	order map[string]*sync.Mutex
 	// lanAt is when a decrypted LAN advertisement last landed for that
 	// device. A cloud backup leaves a recent one alone.
 	lanAt map[string]time.Time
-	// lanTxt is the last advertisement body. A repeat is not reported again.
+	// lanTxt is the last advertisement body. The same body is applied again
+	// for a reading the tile has not accepted yet.
 	lanTxt map[string]string
+	// lanMeter, lanClimate, and lanLevel are when a LAN body last carried
+	// that quantity. A later body that omits one does not clear the time.
+	lanMeter   map[string]time.Time
+	lanClimate map[string]time.Time
+	lanLevel   map[string]time.Time
+	// storedMeter and storedClimate are when that quantity was last
+	// committed from the LAN or a socket push. An older list snap stays off.
+	storedMeter   map[string]time.Time
+	storedClimate map[string]time.Time
+	// snaps is a cloud list row waiting until apply knows the LAN is older.
+	snaps map[string]cloudSnap
 	// lanSeq is the newest advertisement sequence applied for that device.
 	lanSeq map[string]int64
 	// gx is the Victron tiles. Nil in a test that only bridges plugs.

@@ -39,8 +39,13 @@ type Client struct {
 }
 
 // Dial opens a Modbus TCP session. The context bounds the connect.
+// A .local name is resolved on the LAN before the TCP dial.
 func Dial(ctx context.Context, addr string) (*Client, error) {
-	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", addr)
+	target, err := lookupAddr(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", target)
 	if err != nil {
 		return nil, err
 	}

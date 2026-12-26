@@ -11,6 +11,7 @@ import (
 	"thingfabric.dev/go-fabric/device"
 
 	"keep/internal/ewelink"
+	"keep/internal/reading"
 )
 
 // B02-BL is a warm-cool bulb, 6500 K down to 2700 K. Matter states that
@@ -155,11 +156,13 @@ func (s *bulb) apply(ctx context.Context, br int, setBr bool, ct int, setCt bool
 		return err
 	}
 	s.b.mu.Lock()
-	defer s.b.mu.Unlock()
 	s.br = br
 	s.ct = ct
 	s.b.remember(s.name, s.dev, s.outlet, "on")
 	fmt.Printf("%s white %d %d\n", s.name, br, ct)
+	id, outlet := s.dev.ID, s.outlet
+	s.b.mu.Unlock()
+	s.b.mirrorSwitch(id, outlet, true)
 	return nil
 }
 
@@ -180,12 +183,15 @@ func (b *bridge) noteLight(id string, lamp *bulb, d *device.Device) {
 }
 
 // showLight copies a brightness or warmth that arrived outside Home onto
-// the sliders. It does not send anything to the bulb. A Home drag holds
-// the device, and that reading is left alone so the drag is not undone.
-// False means the slider was not updated, including when a command still
-// holds the order lock. holdSwitch runs only after that command returns.
-func (b *bridge) showLight(id string) bool {
-	if b == nil || id == "" {
+// the sliders. It does not send anything to the bulb. False means the
+// level was not accepted: the order lock is held, or the device is inside
+// switchQuiet. The store is written only on success, so a refused level
+// can be offered again from the same advertisement.
+func (b *bridge) showLight(id string, level *reading.Level) bool {
+	if b == nil || id == "" || level == nil {
+		return false
+	}
+	if level.Brightness == nil && level.Warmth == nil {
 		return false
 	}
 	order := b.deviceOrder(id)
@@ -195,11 +201,6 @@ func (b *bridge) showLight(id string) bool {
 	defer order.Unlock()
 	b.mu.Lock()
 	if b.switchHeld(id, time.Now()) {
-		b.mu.Unlock()
-		return false
-	}
-	dev, ok := deviceByID(b.store.Devices, id)
-	if !ok {
 		b.mu.Unlock()
 		return false
 	}
@@ -218,15 +219,24 @@ func (b *bridge) showLight(id string) bool {
 	}
 	br, ct := view.bulb.br, view.bulb.ct
 	brChanged, ctChanged := false, false
-	if dev.Brightness != nil && *dev.Brightness != br {
-		br = *dev.Brightness
+	if level.Brightness != nil && *level.Brightness != br {
+		br = *level.Brightness
 		brChanged = true
 		view.bulb.br = br
 	}
-	if dev.Warmth != nil && *dev.Warmth != ct {
-		ct = *dev.Warmth
+	if level.Warmth != nil && *level.Warmth != ct {
+		ct = *level.Warmth
 		ctChanged = true
 		view.bulb.ct = ct
+	}
+	if i := deviceIndex(b.store.Devices, id); i >= 0 {
+		d := &b.store.Devices[i]
+		if level.Brightness != nil {
+			d.Brightness = cloneInt(&br)
+		}
+		if level.Warmth != nil {
+			d.Warmth = cloneInt(&ct)
+		}
 	}
 	b.mu.Unlock()
 	if brChanged {

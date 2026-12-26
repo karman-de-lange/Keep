@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	bdbidef "thingfabric.dev/go-fabric/cluster/spec/bridgeddevicebasicinformation"
 	psdef "thingfabric.dev/go-fabric/cluster/spec/powersource"
@@ -55,6 +56,11 @@ type gxMeter struct {
 	// have is false until the first reading, including a blank one.
 	have  bool
 	power reading.Power
+	// told is the reading Home was last given. Jitter stays in power
+	// and is drawn with the next real step, or after meterQuiet.
+	told   reading.Power
+	toldOK bool
+	toldAt time.Time
 }
 
 func (m *gxMeter) MatterMeasurementClass() contract.MeasurementClass { return plugClass }
@@ -108,19 +114,40 @@ func (m *gxMeter) Energy() (float64, bool) { return 0, false }
 func (m *gxMeter) HasEnergy() bool { return false }
 
 // store replaces this tile's reading. A nil power is not in the update.
-// A non-nil power with nil watts clears the number.
+// A non-nil power with nil watts clears the number. Home is told on the
+// first reading, on a step of wattStep, and after meterQuiet. A smaller
+// move is kept here so the next draw is the latest number.
 func (m *gxMeter) store(p *reading.Power) {
 	if m == nil || p == nil {
 		return
 	}
 	m.mu.Lock()
-	changed := !m.have || !samePower(m.power, *p)
 	m.power = *p
 	m.have = true
-	m.mu.Unlock()
-	if changed {
-		m.poke()
+	if !m.shouldTell(*p) {
+		m.mu.Unlock()
+		return
 	}
+	m.told = *p
+	m.toldOK = true
+	m.toldAt = time.Now()
+	m.mu.Unlock()
+	m.poke()
+}
+
+// shouldTell reports whether Home should be drawn this reading. The
+// caller holds m.mu.
+func (m *gxMeter) shouldTell(cur reading.Power) bool {
+	if !m.toldOK {
+		return true
+	}
+	if samePower(m.told, cur) {
+		return false
+	}
+	if time.Since(m.toldAt) >= meterQuiet {
+		return true
+	}
+	return powerStep(m.told, cur)
 }
 
 func samePower(a, b reading.Power) bool {

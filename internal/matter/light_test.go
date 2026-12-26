@@ -8,10 +8,33 @@ import (
 	"thingfabric.dev/go-fabric/cluster/spec"
 	colorcontroldef "thingfabric.dev/go-fabric/cluster/spec/colorcontrol"
 	levelcontroldef "thingfabric.dev/go-fabric/cluster/spec/levelcontrol"
+	onoffdef "thingfabric.dev/go-fabric/cluster/spec/onoff"
 	"thingfabric.dev/go-fabric/contract"
 
 	"keep/internal/ewelink"
 )
+
+func TestMirrorSwitchTurnsTheTileOn(t *testing.T) {
+	b := &bridge{}
+	d, err := openAccessory(context.Background(), b, accessory{
+		Key: "abc/0", Name: "Bedroom", Light: true,
+		Device: ewelink.Device{ID: "abc", Name: "Bedroom", Traits: []string{"light"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if onoffdef.Wrap(d.Server(onoffdef.ClusterID)).Get().OnOff {
+		t.Fatal("tile started on")
+	}
+	b.mirrorSwitch("abc", 0, true)
+	if !onoffdef.Wrap(d.Server(onoffdef.ClusterID)).Get().OnOff {
+		t.Fatal("tile stayed off")
+	}
+	b.mirrorSwitch("abc", 0, true)
+	if !onoffdef.Wrap(d.Server(onoffdef.ClusterID)).Get().OnOff {
+		t.Fatal("second mirror cleared the tile")
+	}
+}
 
 func TestColourMapsOntoTheBulb(t *testing.T) {
 	if levelToBrightness(1) != 1 || levelToBrightness(254) != 100 {

@@ -192,6 +192,69 @@ func TestVictronTiles(t *testing.T) {
 	}
 }
 
+func TestGXMeterPokeWaits(t *testing.T) {
+	var n int
+	m := &gxMeter{id: reading.IDHouse}
+	m.OnMatterValueChanged(func() { n++ })
+	house := 800.0
+	m.store(&reading.Power{Watts: &house})
+	if n != 1 {
+		t.Fatalf("pokes %d", n)
+	}
+	m.mu.Lock()
+	firstAt := m.toldAt
+	m.mu.Unlock()
+	m.store(&reading.Power{Watts: &house})
+	if n != 1 {
+		t.Fatalf("pokes %d", n)
+	}
+	m.mu.Lock()
+	if !m.toldAt.Equal(firstAt) {
+		t.Fatal("same reading refreshed the mark")
+	}
+	m.mu.Unlock()
+	jitter := 804.0
+	m.store(&reading.Power{Watts: &jitter})
+	if n != 1 {
+		t.Fatalf("jitter poked %d", n)
+	}
+	m.mu.Lock()
+	if !m.toldAt.Equal(firstAt) {
+		t.Fatal("quiet jitter refreshed the mark")
+	}
+	m.mu.Unlock()
+	if got, ok := m.ActivePower(); !ok || got != jitter {
+		t.Fatalf("stored %v %v", got, ok)
+	}
+	step := 900.0
+	m.store(&reading.Power{Watts: &step})
+	if n != 2 {
+		t.Fatalf("a real step %d", n)
+	}
+	m.mu.Lock()
+	stepAt := m.toldAt
+	m.toldAt = stepAt.Add(-meterQuiet)
+	m.mu.Unlock()
+	m.store(&reading.Power{Watts: &house})
+	if n != 3 {
+		t.Fatalf("after the quiet window %d", n)
+	}
+	m.mu.Lock()
+	drawnAt := m.toldAt
+	m.toldAt = drawnAt.Add(-meterQuiet)
+	aged := m.toldAt
+	m.mu.Unlock()
+	m.store(&reading.Power{Watts: &house})
+	if n != 3 {
+		t.Fatalf("unchanged after the quiet window %d", n)
+	}
+	m.mu.Lock()
+	if !m.toldAt.Equal(aged) {
+		t.Fatal("unchanged reading refreshed the mark")
+	}
+	m.mu.Unlock()
+}
+
 func assertElectricalBlank(t *testing.T, m *gxMeter) {
 	t.Helper()
 	if _, ok := m.ActivePower(); ok {

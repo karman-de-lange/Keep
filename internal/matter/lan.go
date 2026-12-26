@@ -2,6 +2,7 @@ package matter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -21,11 +22,14 @@ const (
 	// lanFreshFor is how long a LAN advertisement keeps the cloud from
 	// replacing that device.
 	lanFreshFor = 45 * time.Second
-	// meterQuiet is the soonest a watt or climate tile is drawn again.
-	// The Apple TV HD acknowledges Matter reports slowly. A plug's watts
-	// change on every LAN ask, and three reports it does not acknowledge
-	// end the Home subscription.
+	// meterQuiet spaces watt and climate reports so a slow ack cannot fill the session.
 	meterQuiet = 30 * time.Second
+	// wattStep is a change drawn at once. Smaller jitter waits out
+	// meterQuiet. A pump or a heater clears it. House load does not.
+	wattStep = 50
+	voltStep = 2
+	ampStep  = 0.2
+	whStep   = 10
 	// seqHold is how long an older sequence is still older. A plug that
 	// rebooted and started its counter again is accepted after this.
 	seqHold = 5 * time.Second
@@ -161,37 +165,46 @@ func (b *bridge) applyReading(u reading.Update) {
 	if b == nil || u.ID == "" {
 		return
 	}
-	// Cloud is the snapshot time. touchLAN runs before the LAN switch is
-	// applied, so this checks the stamp rather than the 45s window.
-	// CopyReadings has already stored meters, climate, and level. A
-	// switch-only advert or a repeat TXT does not poke those tiles, so
-	// they are drawn from the store. The captured on/off is not adopted
-	// and is not written into latest: that would put the LAN switch back.
+	// Cloud time is when the snapshot was taken. Each quantity a LAN body
+	// has carried since then stays. A later switch-only body does not
+	// clear an earlier meter, climate, or level.
+	var levelHeld bool
 	if !u.Cloud.IsZero() {
 		b.mu.Lock()
+		meterLAN := b.lanMeter[u.ID].After(u.Cloud)
+		climateLAN := b.lanClimate[u.ID].After(u.Cloud)
+		levelLAN := b.lanLevel[u.ID].After(u.Cloud)
 		heard := b.lanAt[u.ID].After(u.Cloud)
 		b.mu.Unlock()
+		levelHeld = levelLAN
 		if heard {
+			if u.Power != nil && !meterLAN {
+				b.writeSnap(u.ID, u.Cloud, true, false)
+			}
+			if u.Climate != nil && !climateLAN {
+				b.writeSnap(u.ID, u.Cloud, false, true)
+			}
 			if u.Power != nil {
 				b.pokeOutlet(u.ID, u.Outlet)
 			}
 			if u.Climate != nil {
 				b.pokeClimate(u.ID)
 			}
-			if u.Level != nil && !b.showLight(u.ID) {
-				// The order lock is held for the whole command, and the
-				// quiet flag is set only after it returns. Leave the stored
-				// level alone or latest keeps the cloud brightness while
-				// the slider does not.
+			if u.Level == nil || levelLAN || !b.showLight(u.ID, u.Level) {
 				u.Level = nil
 			}
 			b.syncLatestFromStore(u)
 			return
 		}
+		if u.Power != nil {
+			b.writeSnap(u.ID, u.Cloud, true, false)
+		}
+		if u.Climate != nil {
+			b.writeSnap(u.ID, u.Cloud, false, true)
+		}
 	}
-	// holdSwitch runs only after the command returns, so a quiet-window
-	// check here would still store a level the slider refused for the
-	// whole send. Level is written after showLight accepts it.
+	// Level is stored only after showLight accepts it. Quiet or a held
+	// order lock leaves the slider where the command put it.
 	level := u.Level
 	u.Level = nil
 	b.keepLatest(u)
@@ -210,7 +223,7 @@ func (b *bridge) applyReading(u reading.Update) {
 	if u.Climate != nil {
 		b.pokeClimate(u.ID)
 	}
-	if level != nil && b.showLight(u.ID) {
+	if level != nil && !levelHeld && b.showLight(u.ID, level) {
 		u.Level = level
 		b.keepLatest(u)
 	}
@@ -324,7 +337,7 @@ func (b *bridge) pokeOutlet(id string, outlet int) {
 }
 
 func (b *bridge) pokeClimate(id string) {
-	if !b.due("c/"+id, meterQuiet) {
+	if !b.climateDue(id) {
 		return
 	}
 	b.mu.Lock()
@@ -363,14 +376,16 @@ func (b *bridge) absorbPlain(id string, f ewelink.Found, plain string) []reading
 	if f.Seq > 0 && b.lanSeq[id] > f.Seq && time.Since(b.lanAt[id]) < seqHold {
 		return nil
 	}
+	b.noteCarry(id, plain)
 	sig := f.Raw + "\n" + f.IV
 	if f.Raw != "" && b.lanTxt[id] == sig {
 		b.touchLAN(id)
-		return nil
+		return b.sameAdvert(id, cur, plain)
 	}
 	next := cloneDevice(*cur)
 	ewelink.ApplyAdvertised(&next, plain)
-	updates := changedReadings(id, cur, &next, time.Time{})
+	updates := changedReadings(id, cur, &next, time.Time{}, true)
+	b.noteStored(id, time.Time{}, updates)
 	b.touchLAN(id)
 	if f.Seq > 0 {
 		if b.lanSeq == nil {
@@ -387,11 +402,66 @@ func (b *bridge) absorbPlain(id string, f ewelink.Found, plain string) []reading
 	return updates
 }
 
-// changedReadings writes meters, climate, and level from next onto cur
-// and returns an update for each change. Switches are reported and left
-// for adoptSwitches. cloud is set on a socket push so a newer LAN
-// advertisement wins.
-func changedReadings(id string, cur, next *ewelink.Device, cloud time.Time) []reading.Update {
+// sameAdvert applies a repeated plaintext again. A watt or climate inside
+// the quiet step, or a switch or level refused while a command held the
+// device, is still in this body and has not reached the tile.
+func (b *bridge) sameAdvert(id string, cur *ewelink.Device, plain string) []reading.Update {
+	next := cloneDevice(*cur)
+	ewelink.ApplyAdvertised(&next, plain)
+	updates := changedReadings(id, cur, &next, time.Time{}, true)
+	b.noteStored(id, time.Time{}, updates)
+	for _, u := range b.undrawn(id, cur) {
+		seen := false
+		for _, have := range updates {
+			if have.ID != u.ID || have.Outlet != u.Outlet {
+				continue
+			}
+			if (u.Power != nil && have.Power != nil) || (u.Climate != nil && have.Climate != nil) {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			updates = append(updates, u)
+		}
+	}
+	return updates
+}
+
+// undrawn is a meter or climate the store holds and Home has not been told.
+// The caller holds b.mu. meterDue and climateDue still apply the step and the quiet window.
+func (b *bridge) undrawn(id string, cur *ewelink.Device) []reading.Update {
+	if cur == nil {
+		return nil
+	}
+	var updates []reading.Update
+	for i := range cur.Meters {
+		m := cur.Meter(i)
+		if m.Watts == nil && m.Volts == nil && m.Amps == nil && m.Wh == nil {
+			continue
+		}
+		key := "p/" + id + "/" + itoa(i)
+		if prev, seen := b.reported[key]; seen && meterOne(prev.m, m) {
+			continue
+		}
+		updates = append(updates, reading.Update{ID: id, Outlet: i, Power: powerOf(m)})
+	}
+	curC := reading.Climate{Celsius: cloneFloat(cur.Celsius), Humidity: cloneFloat(cur.Humidity)}
+	if curC.Celsius == nil && curC.Humidity == nil {
+		return updates
+	}
+	if prev, seen := b.climates["c/"+id]; seen && sameClimate(prev.c, curC) {
+		return updates
+	}
+	updates = append(updates, reading.Update{ID: id, Climate: &curC})
+	return updates
+}
+
+// changedReadings reports each change from next. commit writes meters and
+// climate onto cur. Switches and level are not written: adoptSwitches and
+// showLight accept those, and a refused one has to be offered again.
+// cloud is set on a list or a socket push so a newer LAN body wins.
+func changedReadings(id string, cur, next *ewelink.Device, cloud time.Time, commit bool) []reading.Update {
 	var updates []reading.Update
 	if !sameWords(cur.Switches, next.Switches) {
 		n := len(next.Switches)
@@ -415,7 +485,9 @@ func changedReadings(id string, cur, next *ewelink.Device, cloud time.Time) []re
 	}
 	if !metersEqual(cur.Meters, next.Meters) {
 		old := cur.Meters
-		cur.Meters = next.Meters
+		if commit {
+			cur.Meters = cloneMeters(next.Meters)
+		}
 		n := len(next.Meters)
 		if len(old) > n {
 			n = len(old)
@@ -435,18 +507,18 @@ func changedReadings(id string, cur, next *ewelink.Device, cloud time.Time) []re
 		}
 	}
 	if !sameFloat(cur.Celsius, next.Celsius) || !sameFloat(cur.Humidity, next.Humidity) {
-		cur.Celsius = next.Celsius
-		cur.Humidity = next.Humidity
-		cur.Temp = next.Temp
-		cur.Hum = next.Hum
+		if commit {
+			cur.Celsius = cloneFloat(next.Celsius)
+			cur.Humidity = cloneFloat(next.Humidity)
+			cur.Temp = next.Temp
+			cur.Hum = next.Hum
+		}
 		updates = append(updates, reading.Update{ID: id, Climate: &reading.Climate{
 			Celsius:  cloneFloat(next.Celsius),
 			Humidity: cloneFloat(next.Humidity),
 		}, Cloud: cloud})
 	}
 	if !sameInt(cur.Brightness, next.Brightness) || !sameInt(cur.Warmth, next.Warmth) {
-		cur.Brightness = next.Brightness
-		cur.Warmth = next.Warmth
 		updates = append(updates, reading.Update{ID: id, Level: &reading.Level{
 			Brightness: cloneInt(next.Brightness),
 			Warmth:     cloneInt(next.Warmth),
@@ -486,9 +558,9 @@ type meterMark struct {
 	m  ewelink.Meter
 }
 
-// meterDue reports whether this outlet may tell Home now. A step of a
-// watt, a volt, or a watt-hour goes at once. Smaller jitter waits out
-// meterQuiet, which is what a plug sends on every LAN ask.
+// meterDue reports whether this outlet may tell Home now. A step of
+// wattStep or more goes at once. Smaller jitter waits out meterQuiet.
+// An unchanged reading is not drawn again.
 func (b *bridge) meterDue(id string, outlet int) bool {
 	if b == nil {
 		return false
@@ -505,7 +577,7 @@ func (b *bridge) meterDue(id string, outlet int) bool {
 	}
 	prev, seen := b.reported[key]
 	now := time.Now()
-	if seen && now.Sub(prev.at) < meterQuiet && !meterStep(prev.m, cur) {
+	if seen && (meterOne(prev.m, cur) || (now.Sub(prev.at) < meterQuiet && !meterStep(prev.m, cur))) {
 		return false
 	}
 	b.reported[key] = meterMark{at: now, m: cur}
@@ -514,10 +586,17 @@ func (b *bridge) meterDue(id string, outlet int) bool {
 
 // meterStep is a change large enough to draw at once.
 func meterStep(a, b ewelink.Meter) bool {
-	return floatStep(a.Watts, b.Watts, 1) ||
-		floatStep(a.Volts, b.Volts, 1) ||
-		floatStep(a.Amps, b.Amps, 0.05) ||
-		floatStep(a.Wh, b.Wh, 1)
+	return floatStep(a.Watts, b.Watts, wattStep) ||
+		floatStep(a.Volts, b.Volts, voltStep) ||
+		floatStep(a.Amps, b.Amps, ampStep) ||
+		floatStep(a.Wh, b.Wh, whStep)
+}
+
+// powerStep is meterStep for a GX tile, which has no watt-hour counter.
+func powerStep(a, b reading.Power) bool {
+	return floatStep(a.Watts, b.Watts, wattStep) ||
+		floatStep(a.Volts, b.Volts, voltStep) ||
+		floatStep(a.Amps, b.Amps, ampStep)
 }
 
 func floatStep(a, b *float64, step float64) bool {
@@ -531,22 +610,88 @@ func floatStep(a, b *float64, step float64) bool {
 	return d >= step
 }
 
-// due reports whether key may notify Home now. A repeat inside every
-// waits. The first call, and one after the window, go through.
-func (b *bridge) due(key string, every time.Duration) bool {
+// climateMark is the climate Home was last told, and when.
+type climateMark struct {
+	at time.Time
+	c  reading.Climate
+}
+
+// climateDue reports whether this probe may tell Home now. Any move inside
+// meterQuiet waits, and is drawn once the window has passed. An unchanged
+// reading is not drawn again.
+func (b *bridge) climateDue(id string) bool {
 	if b == nil {
 		return false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.poked == nil {
-		b.poked = map[string]time.Time{}
-	}
-	if time.Since(b.poked[key]) < every {
+	dev, ok := deviceByID(b.store.Devices, id)
+	if !ok {
 		return false
 	}
-	b.poked[key] = time.Now()
+	cur := reading.Climate{Celsius: cloneFloat(dev.Celsius), Humidity: cloneFloat(dev.Humidity)}
+	key := "c/" + id
+	if b.climates == nil {
+		b.climates = map[string]climateMark{}
+	}
+	prev, seen := b.climates[key]
+	now := time.Now()
+	if seen && (sameClimate(prev.c, cur) || now.Sub(prev.at) < meterQuiet) {
+		return false
+	}
+	b.climates[key] = climateMark{at: now, c: cur}
 	return true
+}
+
+func sameClimate(a, b reading.Climate) bool {
+	return sameFloat(a.Celsius, b.Celsius) && sameFloat(a.Humidity, b.Humidity)
+}
+
+// noteCarry records a quantity this LAN body actually carried. A later
+// advertisement that omits the quantity leaves the earlier time in place.
+func (b *bridge) noteCarry(id, plain string) {
+	now := time.Now()
+	if carriesMeter(plain) {
+		if b.lanMeter == nil {
+			b.lanMeter = map[string]time.Time{}
+		}
+		b.lanMeter[id] = now
+	}
+	if carriesClimate(plain) {
+		if b.lanClimate == nil {
+			b.lanClimate = map[string]time.Time{}
+		}
+		b.lanClimate[id] = now
+	}
+	if carriesLevel(plain) {
+		if b.lanLevel == nil {
+			b.lanLevel = map[string]time.Time{}
+		}
+		b.lanLevel[id] = now
+	}
+}
+
+// noteStored records a meter or climate commit from the LAN or a socket
+// push. at is the socket time when that push has one. A list snap from
+// before this time is left alone.
+func (b *bridge) noteStored(id string, at time.Time, updates []reading.Update) {
+	if at.IsZero() {
+		at = time.Now()
+	}
+	for _, u := range updates {
+		if u.Power != nil {
+			if b.storedMeter == nil {
+				b.storedMeter = map[string]time.Time{}
+			}
+			b.storedMeter[id] = at
+		}
+		if u.Climate != nil {
+			if b.storedClimate == nil {
+				b.storedClimate = map[string]time.Time{}
+			}
+			b.storedClimate[id] = at
+		}
+	}
 }
 
 func (b *bridge) touchLAN(id string) {
@@ -574,33 +719,102 @@ func deviceIndex(devices []ewelink.Device, id string) int {
 }
 
 func cloneDevice(d ewelink.Device) ewelink.Device {
-	d.Meters = slices.Clone(d.Meters)
+	d.Meters = cloneMeters(d.Meters)
 	d.Switches = slices.Clone(d.Switches)
+	d.Names = slices.Clone(d.Names)
+	d.Traits = slices.Clone(d.Traits)
+	d.Celsius = cloneFloat(d.Celsius)
+	d.Humidity = cloneFloat(d.Humidity)
+	d.Brightness = cloneInt(d.Brightness)
+	d.Warmth = cloneInt(d.Warmth)
 	return d
 }
 
-func cloneReadings(d ewelink.Device) ewelink.Device {
-	return ewelink.Device{
-		Temp:       d.Temp,
-		Hum:        d.Hum,
-		Celsius:    d.Celsius,
-		Humidity:   d.Humidity,
-		Brightness: d.Brightness,
-		Warmth:     d.Warmth,
-		Meters:     slices.Clone(d.Meters),
-		Switches:   slices.Clone(d.Switches),
+func cloneMeters(in []ewelink.Meter) []ewelink.Meter {
+	if in == nil {
+		return nil
 	}
+	out := make([]ewelink.Meter, len(in))
+	for i, m := range in {
+		out[i] = ewelink.Meter{
+			Watts: cloneFloat(m.Watts),
+			Volts: cloneFloat(m.Volts),
+			Amps:  cloneFloat(m.Amps),
+			Wh:    cloneFloat(m.Wh),
+		}
+	}
+	return out
 }
 
-func restoreReadings(dst *ewelink.Device, prev ewelink.Device) {
-	dst.Temp = prev.Temp
-	dst.Hum = prev.Hum
-	dst.Celsius = prev.Celsius
-	dst.Humidity = prev.Humidity
-	dst.Brightness = prev.Brightness
-	dst.Warmth = prev.Warmth
-	dst.Meters = prev.Meters
-	dst.Switches = prev.Switches
+func cloneDevices(in []ewelink.Device) []ewelink.Device {
+	if in == nil {
+		return nil
+	}
+	out := make([]ewelink.Device, len(in))
+	for i := range in {
+		out[i] = cloneDevice(in[i])
+	}
+	return out
+}
+
+// snapshotStore is a copy marshal can read without b.mu. Switches are
+// mutated in place under that lock; a shallow device copy shares the array.
+func snapshotStore(s ewelink.Store) ewelink.Store {
+	s.Devices = cloneDevices(s.Devices)
+	return s
+}
+
+func carriesMeter(plain string) bool {
+	m, ok := plainObject(plain)
+	if !ok {
+		return false
+	}
+	for k := range m {
+		switch k {
+		case "power", "voltage", "current", "totalKwh", "oneKwh", "kwh",
+			"monthKwh", "dayKwh", "weekKwh", "yearKwh":
+			return true
+		}
+		if strings.HasPrefix(k, "actPow_") || strings.HasPrefix(k, "power_") ||
+			strings.HasPrefix(k, "voltage_") || strings.HasPrefix(k, "current_") ||
+			strings.HasPrefix(k, "kwh_") {
+			return true
+		}
+	}
+	return false
+}
+
+func carriesClimate(plain string) bool {
+	m, ok := plainObject(plain)
+	if !ok {
+		return false
+	}
+	_, temp := m["currentTemperature"]
+	_, hum := m["currentHumidity"]
+	return temp || hum
+}
+
+func carriesLevel(plain string) bool {
+	m, ok := plainObject(plain)
+	if !ok {
+		return false
+	}
+	if _, ok := m["ltype"]; ok {
+		return true
+	}
+	_, ok = m["white"]
+	return ok
+}
+
+func plainObject(plain string) (map[string]json.RawMessage, bool) {
+	if plain == "" {
+		return nil, false
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal([]byte(plain), &m) != nil {
+		return nil, false
+	}
+	return m, true
 }
 
 func sameWords(a, b []string) bool {
