@@ -337,28 +337,45 @@ func parseCloud(raw []byte) (CloudPush, bool) {
 		return CloudPush{}, false
 	}
 	if m.Action == "sysmsg" {
-		return CloudPush{ID: m.DeviceID, Online: onlineOf(m.Params)}, true
+		on, ok := reportedOnline(m.Params)
+		if !ok {
+			return CloudPush{ID: m.DeviceID}, true
+		}
+		return CloudPush{ID: m.DeviceID, Online: &on}, true
 	}
 	if len(m.Params) == 0 || m.Params[0] != '{' {
 		return CloudPush{}, false
 	}
-	return CloudPush{ID: m.DeviceID, Params: m.Params, Online: onlineOf(m.Params)}, true
+	// A state report is the device answering. The thing list can be months
+	// stale while the quota is used up, and that report often has no
+	// online field. An explicit online value still wins.
+	on, ok := reportedOnline(m.Params)
+	if !ok {
+		on = true
+	}
+	return CloudPush{ID: m.DeviceID, Params: m.Params, Online: &on}, true
 }
 
-func onlineOf(params json.RawMessage) *bool {
+// reportedOnline reads a presence value. ok is false when the report
+// does not say. A number is the same flag some firmware sends as 0 or 1.
+func reportedOnline(params json.RawMessage) (bool, bool) {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(params, &m) != nil {
-		return nil
+		return false, false
 	}
-	raw, ok := m["online"]
-	if !ok {
-		return nil
+	raw, found := m["online"]
+	if !found {
+		return false, false
 	}
 	var v bool
-	if json.Unmarshal(raw, &v) != nil {
-		return nil
+	if json.Unmarshal(raw, &v) == nil {
+		return v, true
 	}
-	return &v
+	var n int
+	if json.Unmarshal(raw, &n) == nil && (n == 0 || n == 1) {
+		return n == 1, true
+	}
+	return false, false
 }
 
 func emitPush(ctx context.Context, out chan<- CloudPush, p CloudPush) error {

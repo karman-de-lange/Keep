@@ -2,6 +2,7 @@ package matter
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,12 +17,15 @@ import (
 	"testing"
 	"time"
 
+	"thingfabric.dev/go-fabric/cluster/core"
 	basicdef "thingfabric.dev/go-fabric/cluster/spec/basicinformation"
 	colorcontroldef "thingfabric.dev/go-fabric/cluster/spec/colorcontrol"
 	levelcontroldef "thingfabric.dev/go-fabric/cluster/spec/levelcontrol"
 	temperaturemeasurementdef "thingfabric.dev/go-fabric/cluster/spec/temperaturemeasurement"
 	"thingfabric.dev/go-fabric/contract"
+	"thingfabric.dev/go-fabric/datatype"
 	"thingfabric.dev/go-fabric/device"
+	"thingfabric.dev/go-fabric/endpoint"
 	"thingfabric.dev/go-fabric/node"
 	"thingfabric.dev/go-fabric/store"
 
@@ -948,6 +952,126 @@ func TestOldBridgeNameBecomesKeep(t *testing.T) {
 	if got := readNodeLabel(t, n); got != "House" {
 		t.Fatalf("custom label %q", got)
 	}
+}
+
+func TestOfflineDeviceIsUnreachable(t *testing.T) {
+	t.Chdir(t.TempDir())
+	ctx := context.Background()
+	n := quietHub(t)
+	dry := ewelink.Device{ID: "dry", Name: "Dehydrator", Online: false, Switches: []string{"off"}}
+	pump := ewelink.Device{
+		ID: "pump", Name: "David Pump", Online: true, Switches: []string{"on"},
+		Traits: []string{"temperature", "humidity"},
+	}
+	b := &bridge{store: ewelink.Store{Devices: []ewelink.Device{dry, pump}}}
+	for _, a := range []accessory{
+		{Key: "dry/0", Name: "Dehydrator", Device: dry, Kind: kindPlug},
+		{Key: "pump/0", Name: "David Pump", Device: pump, Kind: kindPlug},
+		{Key: "pump/temp", Name: "David Pump temperature", Device: pump, Kind: kindTemp},
+		{Key: "pump/hum", Name: "David Pump humidity", Device: pump, Kind: kindHum},
+	} {
+		if err := addAccessory(ctx, n, b, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := n.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tiles := bridgedByName(t, n)
+	if tiles["Dehydrator"].Reachable() {
+		t.Fatal("dehydrator started reachable")
+	}
+	for _, name := range []string{"David Pump", "David Pump temperature", "David Pump humidity"} {
+		if !tiles[name].Reachable() {
+			t.Fatalf("%s started unreachable", name)
+		}
+	}
+
+	on := true
+	if extra := b.absorbCloud(ewelink.CloudPush{ID: "dry", Online: &on}); len(extra) != 0 || !tiles["Dehydrator"].Reachable() {
+		t.Fatalf("came online: updates %d reachable %v", len(extra), tiles["Dehydrator"].Reachable())
+	}
+	if extra := b.absorbCloud(ewelink.CloudPush{ID: "dry", Online: &on}); len(extra) != 0 || !tiles["Dehydrator"].Reachable() {
+		t.Fatal("a repeated online report moved the tile")
+	}
+	off := false
+	b.lanAt = map[string]time.Time{"dry": time.Now()}
+	if extra := b.absorbCloud(ewelink.CloudPush{ID: "dry", Online: &off, Params: json.RawMessage(`{"switch":"on"}`)}); len(extra) != 0 || !tiles["Dehydrator"].Reachable() || b.store.Devices[0].Online {
+		t.Fatalf("lan keeps the tile: updates %d reachable %v online %v", len(extra), tiles["Dehydrator"].Reachable(), b.store.Devices[0].Online)
+	}
+
+	b.installList(ewelink.Store{Devices: []ewelink.Device{
+		{ID: "dry", Name: "Dehydrator", Online: true, Switches: []string{"off"}},
+		{ID: "pump", Name: "David Pump", Online: false, Switches: []string{"on"}},
+	}})
+	if !tiles["Dehydrator"].Reachable() || !b.store.Devices[0].Online {
+		t.Fatal("list left the dehydrator offline")
+	}
+	if b.store.Devices[1].Online {
+		t.Fatal("list left the pump online")
+	}
+	for _, name := range []string{"David Pump", "David Pump temperature", "David Pump humidity"} {
+		if tiles[name].Reachable() {
+			t.Fatalf("%s stayed reachable", name)
+		}
+	}
+}
+
+// quietHub is a node that does not advertise and listens on localhost only.
+func quietHub(t *testing.T) *node.Node {
+	t.Helper()
+	salt := make([]byte, node.PBKDFSaltMax)
+	if _, err := rand.Read(salt); err != nil {
+		t.Fatal(err)
+	}
+	n, err := node.New(context.Background(), node.Config{
+		Commissioning: node.Commissioning{
+			Passcode: 20202021, Discriminator: 3840,
+			PBKDFIterations: 1000, Salt: salt,
+		},
+		ProductDescription: node.ProductDescription{
+			Name: "Keep", VendorID: datatype.VendorID(testVendorID), ProductID: testProductID,
+		},
+		BasicInformation: node.BasicInformation{
+			VendorName: "Keep", ProductName: "Keep", NodeLabel: "Keep", SerialNumber: "keep",
+		},
+		Store:   node.StorePath{Path: filepath.Join(t.TempDir(), "fabric.db")},
+		Network: node.Network{Listen: "127.0.0.1:0", MDNS: node.MDNSOff{}},
+		Limits:  node.Limits{SubscriptionMaxInterval: time.Minute},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n.Stop(context.Background()) })
+	return n
+}
+
+func bridgedByName(t *testing.T, n *node.Node) map[string]*core.BridgedDeviceBasicInformation {
+	t.Helper()
+	topo := n.Bridge().Topology()
+	if topo == nil {
+		t.Fatal("topology")
+	}
+	out := map[string]*core.BridgedDeviceBasicInformation{}
+	for _, ep := range topo.Endpoints {
+		if ep == nil || ep.FriendlyName == "" {
+			continue
+		}
+		var info *core.BridgedDeviceBasicInformation
+		for _, srv := range endpoint.ClusterServers(ep) {
+			if b, ok := srv.(*core.BridgedDeviceBasicInformation); ok {
+				info = b
+			}
+		}
+		if info == nil {
+			t.Fatalf("%s has no bridged information", ep.FriendlyName)
+		}
+		out[ep.FriendlyName] = info
+	}
+	if out["Dehydrator"] == nil || out["David Pump"] == nil {
+		t.Fatalf("tiles %v", out)
+	}
+	return out
 }
 
 func readNodeLabel(t *testing.T, n *node.Node) string {

@@ -89,7 +89,11 @@ func Serve(ctx context.Context, s ewelink.Store, readings chan reading.Update) e
 	} else {
 		fmt.Printf("Bridging %d.\n", len(list))
 		for _, a := range list {
-			fmt.Printf("  %s\n", a.Name)
+			if a.Device.Online {
+				fmt.Printf("  %s\n", a.Name)
+				continue
+			}
+			fmt.Printf("  %s offline\n", a.Name)
 		}
 	}
 	gx := &gx{}
@@ -213,6 +217,17 @@ func addAccessory(ctx context.Context, n *node.Node, b *bridge, a accessory) err
 	d, err := openAccessory(ctx, b, a)
 	if err != nil {
 		return err
+	}
+	if b != nil {
+		b.noteEnd(a.Device.ID, d)
+	}
+	// Home starts a bridged device reachable. The endpoint is assembled
+	// from the value set here, so an eWeLink device the list already
+	// calls offline is unreachable on the first read.
+	if a.Device.ID != "" && !a.Device.Online {
+		if err := d.SetReachable(ctx, false); err != nil {
+			return err
+		}
 	}
 	return n.Aggregator().Add(ctx, d)
 }
@@ -370,6 +385,13 @@ type bridge struct {
 	// lanTxt is the last advertisement body. The same body is applied again
 	// for a reading the tile has not accepted yet.
 	lanTxt map[string]string
+	// lanCarry is which quantities that body held, so a repeat can refresh
+	// their times without parsing it again.
+	lanCarry map[string]carried
+	// wantSwitch and wantLevel are a switch or a slider the last body
+	// offered and the store has not accepted yet.
+	wantSwitch map[string][]string
+	wantLevel  map[string]owedLevel
 	// lanMeter, lanClimate, and lanLevel are when a LAN body last carried
 	// that quantity. A later body that omits one does not clear the time.
 	lanMeter   map[string]time.Time
@@ -388,6 +410,76 @@ type bridge struct {
 	// latest is the newest reading for each id. A later output can start
 	// from it. Nil fields were not in that update.
 	latest map[string]reading.Update
+	// ends are the Home endpoints of one eWeLink device. A plug and its
+	// temperature and humidity tiles share that device's online flag.
+	// Filled while the accessories are added, then only read.
+	ends map[string][]*device.Device
+}
+
+// presence is one eWeLink online flag that moved.
+type presence struct {
+	id string
+	on bool
+}
+
+func (b *bridge) noteEnd(id string, d *device.Device) {
+	if b == nil || id == "" || d == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ends == nil {
+		b.ends = map[string][]*device.Device{}
+	}
+	b.ends[id] = append(b.ends[id], d)
+}
+
+// showOnline sets Reachable on every tile of a device whose online flag
+// moved. The same value is left alone. The lock is not held across the
+// Matter call.
+func (b *bridge) showOnline(rows []presence) {
+	if b == nil || len(rows) == 0 {
+		return
+	}
+	type job struct {
+		name string
+		on   bool
+		ds   []*device.Device
+	}
+	var jobs []job
+	b.mu.Lock()
+	for _, row := range rows {
+		var ds []*device.Device
+		for _, d := range b.ends[row.id] {
+			if d != nil && d.Reachable() != row.on {
+				ds = append(ds, d)
+			}
+		}
+		if len(ds) == 0 {
+			continue
+		}
+		name := row.id
+		for _, dev := range b.store.Devices {
+			if dev.ID == row.id && dev.Name != "" {
+				name = dev.Name
+				break
+			}
+		}
+		jobs = append(jobs, job{name: name, on: row.on, ds: ds})
+	}
+	b.mu.Unlock()
+	for _, j := range jobs {
+		for _, d := range j.ds {
+			if err := d.SetReachable(context.Background(), j.on); err != nil {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", j.name, err)
+			}
+		}
+		word := "offline"
+		if j.on {
+			word = "online"
+		}
+		fmt.Printf("%s %s\n", j.name, word)
+	}
 }
 
 type switchView struct {

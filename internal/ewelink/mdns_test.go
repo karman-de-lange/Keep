@@ -54,6 +54,18 @@ func sampleAdvertisement() []byte {
 	return msg
 }
 
+func TestMentionsEWeLink(t *testing.T) {
+	if !mentionsEWeLink(sampleAdvertisement()) {
+		t.Fatal("sample")
+	}
+	if mentionsEWeLink([]byte("matter _matter._tcp.local")) {
+		t.Fatal("other service")
+	}
+	if !mentionsEWeLink([]byte("EWELINK")) {
+		t.Fatal("case")
+	}
+}
+
 func TestParseMDNS(t *testing.T) {
 	got := parseMDNS(sampleAdvertisement())
 	f, ok := got["1000abcdef"]

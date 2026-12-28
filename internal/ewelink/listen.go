@@ -30,7 +30,8 @@ func ListenLAN(ctx context.Context, out chan<- Sighting, started chan<- struct{}
 		if ctx.Err() != nil {
 			return nil
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		// The deadline only notices shutdown. A real packet wakes the read.
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		n, _, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -40,6 +41,9 @@ func ListenLAN(ctx context.Context, out chan<- Sighting, started chan<- struct{}
 				continue
 			}
 			return err
+		}
+		if !mentionsEWeLink(buf[:n]) {
+			continue
 		}
 		for id, f := range parseMDNS(buf[:n]) {
 			if id == "" {

@@ -45,6 +45,55 @@ func (b *bridge) followLAN(ctx context.Context, out chan<- reading.Update) {
 	go b.queryLAN(ctx, sightings)
 	go b.listenLAN(ctx, sightings)
 	go b.decodeLAN(ctx, sightings, out)
+	go b.holdLAN(ctx)
+}
+
+// holdLAN drops a tile the cloud already calls offline once this subnet
+// has stopped hearing it. A fresh advertisement keeps the tile up.
+func (b *bridge) holdLAN(ctx context.Context) {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			b.releaseStale()
+		}
+	}
+}
+
+func (b *bridge) releaseStale() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	now := time.Now()
+	var rows []presence
+	for i := range b.store.Devices {
+		d := &b.store.Devices[i]
+		if d.ID == "" || d.Online || b.heardOnLAN(d.ID, now) {
+			continue
+		}
+		rows = append(rows, presence{id: d.ID, on: false})
+	}
+	b.mu.Unlock()
+	b.showOnline(rows)
+}
+
+// showLAN lifts the tile when a cloud-offline device answers here.
+func (b *bridge) showLAN(id string) {
+	if b == nil || id == "" {
+		return
+	}
+	b.mu.Lock()
+	i := deviceIndex(b.store.Devices, id)
+	if i < 0 || b.store.Devices[i].Online || !b.heardOnLAN(id, time.Now()) {
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Unlock()
+	b.showOnline([]presence{{id: id, on: true}})
 }
 
 func (b *bridge) listenLAN(ctx context.Context, out chan<- ewelink.Sighting) {
@@ -106,6 +155,13 @@ func (b *bridge) decodeLAN(ctx context.Context, in <-chan ewelink.Sighting, out 
 		case <-ctx.Done():
 			return
 		case s := <-in:
+			if updates, known := b.knownBody(s.ID, s.Found); known {
+				b.showLAN(s.ID)
+				if !b.sendReadings(ctx, out, updates) {
+					return
+				}
+				continue
+			}
 			b.mu.Lock()
 			dev, found := deviceByID(b.store.Devices, s.ID)
 			b.mu.Unlock()
@@ -116,6 +172,7 @@ func (b *bridge) decodeLAN(ctx context.Context, in <-chan ewelink.Sighting, out 
 			if !b.sendReadings(ctx, out, b.absorbPlain(s.ID, s.Found, plain)) {
 				return
 			}
+			b.showLAN(s.ID)
 		}
 	}
 }
@@ -376,16 +433,21 @@ func (b *bridge) absorbPlain(id string, f ewelink.Found, plain string) []reading
 	if f.Seq > 0 && b.lanSeq[id] > f.Seq && time.Since(b.lanAt[id]) < seqHold {
 		return nil
 	}
-	b.noteCarry(id, plain)
+	obj, ok := plainObject(plain)
+	if !ok {
+		return nil
+	}
+	b.noteCarry(id, obj)
 	sig := f.Raw + "\n" + f.IV
 	if f.Raw != "" && b.lanTxt[id] == sig {
 		b.touchLAN(id)
-		return b.sameAdvert(id, cur, plain)
+		return b.repeatBody(id, cur)
 	}
 	next := cloneDevice(*cur)
-	ewelink.ApplyAdvertised(&next, plain)
+	ewelink.ApplyParams(&next, obj)
 	updates := changedReadings(id, cur, &next, time.Time{}, true)
 	b.noteStored(id, time.Time{}, updates)
+	b.rememberOwed(id, &next, updates)
 	b.touchLAN(id)
 	if f.Seq > 0 {
 		if b.lanSeq == nil {
@@ -402,28 +464,115 @@ func (b *bridge) absorbPlain(id string, f ewelink.Found, plain string) []reading
 	return updates
 }
 
-// sameAdvert applies a repeated plaintext again. A watt or climate inside
-// the quiet step, or a switch or level refused while a command held the
-// device, is still in this body and has not reached the tile.
-func (b *bridge) sameAdvert(id string, cur *ewelink.Device, plain string) []reading.Update {
-	next := cloneDevice(*cur)
-	ewelink.ApplyAdvertised(&next, plain)
-	updates := changedReadings(id, cur, &next, time.Time{}, true)
-	b.noteStored(id, time.Time{}, updates)
-	for _, u := range b.undrawn(id, cur) {
-		seen := false
-		for _, have := range updates {
-			if have.ID != u.ID || have.Outlet != u.Outlet {
-				continue
-			}
-			if (u.Power != nil && have.Power != nil) || (u.Climate != nil && have.Climate != nil) {
-				seen = true
-				break
-			}
+// knownBody handles an advertisement whose raw text was already applied.
+// The cipher stays closed. False means the caller still has to decrypt.
+func (b *bridge) knownBody(id string, f ewelink.Found) ([]reading.Update, bool) {
+	if b == nil || id == "" || f.Raw == "" {
+		return nil, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	sig := f.Raw + "\n" + f.IV
+	if b.lanTxt[id] != sig {
+		return nil, false
+	}
+	i := deviceIndex(b.store.Devices, id)
+	if i < 0 {
+		return nil, false
+	}
+	cur := &b.store.Devices[i]
+	noteAddress(cur, f)
+	if f.Seq > 0 && b.lanSeq[id] > f.Seq && time.Since(b.lanAt[id]) < seqHold {
+		return nil, true
+	}
+	b.touchLAN(id)
+	b.refreshCarry(id)
+	return b.repeatBody(id, cur), true
+}
+
+// repeatBody offers a stored reading the tile has not accepted, and a
+// switch or level the last body asked for and the store still lacks.
+func (b *bridge) repeatBody(id string, cur *ewelink.Device) []reading.Update {
+	updates := b.undrawn(id, cur)
+	if want, ok := b.wantSwitch[id]; ok && !sameWords(cur.Switches, want) {
+		updates = append(updates, switchUpdates(id, cur.Switches, want)...)
+	} else {
+		delete(b.wantSwitch, id)
+	}
+	if want, ok := b.wantLevel[id]; ok && (!sameInt(cur.Brightness, want.brightness) || !sameInt(cur.Warmth, want.warmth)) {
+		updates = append(updates, reading.Update{ID: id, Level: &reading.Level{
+			Brightness: cloneInt(want.brightness),
+			Warmth:     cloneInt(want.warmth),
+		}})
+	} else {
+		delete(b.wantLevel, id)
+	}
+	return updates
+}
+
+// owedLevel is the brightness and warmth a body offered.
+type owedLevel struct {
+	brightness *int
+	warmth     *int
+}
+
+// carried is which quantities the last LAN body held.
+type carried struct {
+	meter   bool
+	climate bool
+	level   bool
+}
+
+// rememberOwed keeps a switch or level the store does not have yet, so a
+// repeat of this body can offer it again without the plaintext.
+func (b *bridge) rememberOwed(id string, next *ewelink.Device, updates []reading.Update) {
+	switchSeen := false
+	levelSeen := false
+	for _, u := range updates {
+		if u.Switch != nil {
+			switchSeen = true
 		}
-		if !seen {
-			updates = append(updates, u)
+		if u.Level != nil {
+			levelSeen = true
 		}
+	}
+	if switchSeen {
+		if b.wantSwitch == nil {
+			b.wantSwitch = map[string][]string{}
+		}
+		b.wantSwitch[id] = slices.Clone(next.Switches)
+	} else {
+		delete(b.wantSwitch, id)
+	}
+	if levelSeen {
+		if b.wantLevel == nil {
+			b.wantLevel = map[string]owedLevel{}
+		}
+		b.wantLevel[id] = owedLevel{brightness: cloneInt(next.Brightness), warmth: cloneInt(next.Warmth)}
+	} else {
+		delete(b.wantLevel, id)
+	}
+}
+
+func switchUpdates(id string, cur, want []string) []reading.Update {
+	n := len(want)
+	if len(cur) > n {
+		n = len(cur)
+	}
+	var updates []reading.Update
+	for i := 0; i < n; i++ {
+		var prev, word string
+		if i < len(cur) {
+			prev = cur[i]
+		}
+		if i < len(want) {
+			word = want[i]
+		}
+		if prev == word || (word != "on" && word != "off") {
+			continue
+		}
+		on := word == "on"
+		updates = append(updates, reading.Update{ID: id, Outlet: i, Switch: &on})
 	}
 	return updates
 }
@@ -649,24 +798,48 @@ func sameClimate(a, b reading.Climate) bool {
 
 // noteCarry records a quantity this LAN body actually carried. A later
 // advertisement that omits the quantity leaves the earlier time in place.
-func (b *bridge) noteCarry(id, plain string) {
+func (b *bridge) noteCarry(id string, m map[string]json.RawMessage) {
 	now := time.Now()
-	if carriesMeter(plain) {
+	c := carried{
+		meter:   carriesMeter(m),
+		climate: carriesClimate(m),
+		level:   carriesLevel(m),
+	}
+	if b.lanCarry == nil {
+		b.lanCarry = map[string]carried{}
+	}
+	b.lanCarry[id] = c
+	if c.meter {
 		if b.lanMeter == nil {
 			b.lanMeter = map[string]time.Time{}
 		}
 		b.lanMeter[id] = now
 	}
-	if carriesClimate(plain) {
+	if c.climate {
 		if b.lanClimate == nil {
 			b.lanClimate = map[string]time.Time{}
 		}
 		b.lanClimate[id] = now
 	}
-	if carriesLevel(plain) {
+	if c.level {
 		if b.lanLevel == nil {
 			b.lanLevel = map[string]time.Time{}
 		}
+		b.lanLevel[id] = now
+	}
+}
+
+// refreshCarry moves the times for the quantities the saved body carried.
+func (b *bridge) refreshCarry(id string) {
+	c := b.lanCarry[id]
+	now := time.Now()
+	if c.meter && b.lanMeter != nil {
+		b.lanMeter[id] = now
+	}
+	if c.climate && b.lanClimate != nil {
+		b.lanClimate[id] = now
+	}
+	if c.level && b.lanLevel != nil {
 		b.lanLevel[id] = now
 	}
 }
@@ -764,9 +937,8 @@ func snapshotStore(s ewelink.Store) ewelink.Store {
 	return s
 }
 
-func carriesMeter(plain string) bool {
-	m, ok := plainObject(plain)
-	if !ok {
+func carriesMeter(m map[string]json.RawMessage) bool {
+	if m == nil {
 		return false
 	}
 	for k := range m {
@@ -784,9 +956,8 @@ func carriesMeter(plain string) bool {
 	return false
 }
 
-func carriesClimate(plain string) bool {
-	m, ok := plainObject(plain)
-	if !ok {
+func carriesClimate(m map[string]json.RawMessage) bool {
+	if m == nil {
 		return false
 	}
 	_, temp := m["currentTemperature"]
@@ -794,15 +965,14 @@ func carriesClimate(plain string) bool {
 	return temp || hum
 }
 
-func carriesLevel(plain string) bool {
-	m, ok := plainObject(plain)
-	if !ok {
+func carriesLevel(m map[string]json.RawMessage) bool {
+	if m == nil {
 		return false
 	}
 	if _, ok := m["ltype"]; ok {
 		return true
 	}
-	_, ok = m["white"]
+	_, ok := m["white"]
 	return ok
 }
 

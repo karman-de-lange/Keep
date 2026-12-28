@@ -62,16 +62,28 @@ func TestHandshakeInterval(t *testing.T) {
 
 func TestParseCloud(t *testing.T) {
 	push, ok := parseCloud([]byte(`{"action":"update","deviceid":"p","params":{"switch":"on"}}`))
-	if !ok || push.ID != "p" || !strings.Contains(string(push.Params), "on") {
+	if !ok || push.ID != "p" || !strings.Contains(string(push.Params), "on") || push.Online == nil || !*push.Online {
 		t.Fatalf("%+v %v", push, ok)
 	}
 	push, ok = parseCloud([]byte(`{"action":"sysmsg","deviceid":"p","params":{"online":false}}`))
 	if !ok || push.Online == nil || *push.Online || len(push.Params) != 0 {
 		t.Fatalf("%+v", push)
 	}
+	push, ok = parseCloud([]byte(`{"action":"update","deviceid":"p","params":{"online":false,"switch":"on"}}`))
+	if !ok || push.Online == nil || *push.Online {
+		t.Fatalf("explicit offline %+v", push)
+	}
+	push, ok = parseCloud([]byte(`{"action":"update","deviceid":"p","params":{"online":0}}`))
+	if !ok || push.Online == nil || *push.Online {
+		t.Fatalf("numeric offline %+v", push)
+	}
+	push, ok = parseCloud([]byte(`{"action":"update","deviceid":"p","params":{"online":1}}`))
+	if !ok || push.Online == nil || !*push.Online {
+		t.Fatalf("numeric online %+v", push)
+	}
 	push, ok = parseCloud([]byte(`{"error":0,"deviceid":"p","params":{"power":1}}`))
-	if !ok || push.ID != "p" {
-		t.Fatalf("query %v", ok)
+	if !ok || push.ID != "p" || push.Online == nil || !*push.Online {
+		t.Fatalf("query %+v %v", push, ok)
 	}
 	if _, ok := parseCloud([]byte("pong")); ok {
 		t.Fatal("pong")

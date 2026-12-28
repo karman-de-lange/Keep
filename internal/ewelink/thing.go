@@ -471,39 +471,46 @@ func ApplyAdvertised(d *Device, plain string) {
 		return
 	}
 	var params map[string]json.RawMessage
-	if json.Unmarshal([]byte(plain), &params) == nil {
-		d.readSensors(params)
-	}
-	var body struct {
-		Switch   string `json:"switch"`
-		Switches []struct {
-			Switch string `json:"switch"`
-			Outlet int    `json:"outlet"`
-		} `json:"switches"`
-	}
-	if json.Unmarshal([]byte(plain), &body) != nil {
+	if json.Unmarshal([]byte(plain), &params) != nil {
 		return
 	}
-	if body.Switch != "" && len(body.Switches) == 0 {
-		d.Switches = []string{body.Switch}
+	ApplyParams(d, params)
+}
+
+// ApplyParams is ApplyAdvertised for a body that is already one JSON object.
+func ApplyParams(d *Device, params map[string]json.RawMessage) {
+	if d == nil || params == nil {
+		return
+	}
+	d.readSensors(params)
+	sw, _ := jsonString(params["switch"])
+	var list []struct {
+		Switch string `json:"switch"`
+		Outlet int    `json:"outlet"`
+	}
+	if raw := params["switches"]; len(raw) > 0 {
+		_ = json.Unmarshal(raw, &list)
+	}
+	if sw != "" && len(list) == 0 {
+		d.Switches = []string{sw}
 		if d.Channels == 0 {
 			d.Channels = 1
 		}
 		return
 	}
 	if d.UIID == 138 {
-		for _, sw := range body.Switches {
-			if sw.Outlet == 0 && sw.Switch != "" {
+		for _, item := range list {
+			if item.Outlet == 0 && item.Switch != "" {
 				d.Channels = 1
-				d.Switches = []string{sw.Switch}
+				d.Switches = []string{item.Switch}
 			}
 		}
 		return
 	}
 	n := len(d.Switches)
-	for _, sw := range body.Switches {
-		if sw.Outlet+1 > n {
-			n = sw.Outlet + 1
+	for _, item := range list {
+		if item.Outlet+1 > n {
+			n = item.Outlet + 1
 		}
 	}
 	if n == 0 {
@@ -511,9 +518,9 @@ func ApplyAdvertised(d *Device, plain string) {
 	}
 	next := make([]string, n)
 	copy(next, d.Switches)
-	for _, sw := range body.Switches {
-		if sw.Outlet >= 0 && sw.Outlet < len(next) {
-			next[sw.Outlet] = sw.Switch
+	for _, item := range list {
+		if item.Outlet >= 0 && item.Outlet < len(next) {
+			next[item.Outlet] = item.Switch
 		}
 	}
 	d.Switches = next

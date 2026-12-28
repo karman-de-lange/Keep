@@ -175,6 +175,7 @@ func (b *bridge) installList(next ewelink.Store) []reading.Update {
 	for i := range b.store.Devices {
 		index[b.store.Devices[i].ID] = i
 	}
+	var flip []presence
 	for _, d := range next.Devices {
 		i, ok := index[d.ID]
 		if !ok {
@@ -184,6 +185,9 @@ func (b *bridge) installList(next ewelink.Store) []reading.Update {
 		cur := &b.store.Devices[i]
 		cur.Name = d.Name
 		cur.Home = d.Home
+		if cur.Online != d.Online {
+			flip = append(flip, presence{id: d.ID, on: d.Online})
+		}
 		cur.Online = d.Online
 		cur.Model = d.Model
 		cur.Product = d.Product
@@ -196,6 +200,7 @@ func (b *bridge) installList(next ewelink.Store) []reading.Update {
 		}
 	}
 	b.mu.Unlock()
+	b.showOnline(flip)
 	updates := b.cloudUpdates(next.Devices)
 	b.commitListed(updates)
 	b.mu.Lock()
@@ -227,26 +232,33 @@ func (b *bridge) absorbCloud(p ewelink.CloudPush) []reading.Update {
 		return nil
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	i := deviceIndex(b.store.Devices, p.ID)
 	if i < 0 {
+		b.mu.Unlock()
 		return nil
 	}
 	cur := &b.store.Devices[i]
-	if p.Online != nil {
-		cur.Online = *p.Online
-	}
+	var flip []presence
 	taken := time.Now()
-	if b.heardOnLAN(p.ID, taken) {
-		return nil
+	if p.Online != nil {
+		if cur.Online != *p.Online {
+			cur.Online = *p.Online
+		}
+		// A plug that just spoke on this subnet is still there when the
+		// cloud calls it offline.
+		flip = []presence{{id: p.ID, on: *p.Online || b.heardOnLAN(p.ID, taken)}}
 	}
-	if len(p.Params) == 0 || p.Params[0] != '{' {
+	if b.heardOnLAN(p.ID, taken) || len(p.Params) == 0 || p.Params[0] != '{' {
+		b.mu.Unlock()
+		b.showOnline(flip)
 		return nil
 	}
 	next := cloneDevice(*cur)
 	ewelink.ApplyAdvertised(&next, string(p.Params))
 	updates := changedReadings(p.ID, cur, &next, taken, true)
 	b.noteStored(p.ID, taken, updates)
+	b.mu.Unlock()
+	b.showOnline(flip)
 	return updates
 }
 

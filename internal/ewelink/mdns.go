@@ -156,6 +156,32 @@ func itoa(n int) string {
 	return string(d[i:])
 }
 
+// mentionsEWeLink reports whether the datagram names an eWeLink service.
+// The listener sees every multicast packet on the subnet.
+func mentionsEWeLink(msg []byte) bool {
+	const needle = "ewelink"
+	if len(msg) < len(needle) {
+		return false
+	}
+	for i := 0; i+len(needle) <= len(msg); i++ {
+		match := true
+		for j := 0; j < len(needle); j++ {
+			c := msg[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 func ewelinkID(name string) string {
 	label := name
 	if i := strings.IndexByte(label, '.'); i >= 0 {
